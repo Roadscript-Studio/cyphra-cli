@@ -1,8 +1,10 @@
 # Cyphra CLI
 
-`cyphra-cli` is the public command-line, workflow DSL, and local TUI repository for Cyphra CLI.
+`cyphra-cli` is the public command-line interface, workflow DSL, and terminal application for the Roadscript platform.
 
-Roadscript is an authenticity tooling project focused on media provenance, invisible watermarking workflows, and verification-oriented application infrastructure. This repository demonstrates the public application layer around Roadscript while keeping the private core engine implementation separate.
+It demonstrates the developer-facing application layer around Roadscript, including command execution, workflow authoring, local tooling, and package integration, while the core watermarking engine remains private.
+
+Roadscript is a C++ platform for content authentication and verifiable digital media. It combines invisible watermarking, workflow automation, and developer tooling into a modular architecture for building authenticity-aware applications.
 
 ## Repository Role
 
@@ -11,7 +13,7 @@ This repository is part of the Roadscript public/private repository ecosystem:
 | Repository | Visibility | Purpose |
 |---|---:|---|
 | [`roadscript-docs`](https://github.com/Roadscript-Studio/roadscript-docs) | Public | Public overview, architecture notes, repository boundaries, and development milestones. |
-| [`cyphra-cli`](https://github.com/Roadscript-Studio/cyphra-cli) | Public | Standalone CLI, workflow DSL, local TUI prototype, examples, tests, and tooling. |
+| [`cyphra-cli`](https://github.com/Roadscript-Studio/cyphra-cli) | Public | Standalone CLI, workflow DSL, interactive terminal UI, examples, tests, and tooling. |
 | [`roadscript-site`](https://github.com/Roadscript-Studio/roadscript-site) | Public | Public website and sample-driven demo surface. |
 | `roadscript-engine` | Private | Private C++ core package consumed by the application layer. |
 
@@ -21,13 +23,13 @@ This repository is part of the Roadscript public/private repository ecosystem:
 
 This repository contains:
 
-- a C++ CLI frontend
 - the `rse` command-line application
+- a C++ command-line frontend
 - the Cyphra workflow DSL
-- a local TUI prototype
+- an interactive terminal UI
 - runnable workflow examples
-- CLI-level regression tests and fixtures
-- corpus/evaluation helper tooling
+- CLI regression tests and fixtures
+- evaluation and reporting tools
 
 The repository should be read as a public engineering artifact and a working application shell around the private Engine package. It is not presented as a finished end-user product release.
 
@@ -99,28 +101,38 @@ The example workflow is designed to exercise the CLI and DSL planning path witho
 
 ## Current Status
 
-- Active development
-- Public application/tooling repository
-- Private Engine dependency through `RoadscriptEngine`
-- Standalone CMake build against an installed Engine package
-- Runnable workflow examples and CLI-level tests
-- Local TUI prototype for command exploration
+- Actively developed
+- Public application-layer repository
+- Built against the private `RoadscriptEngine` package
+- Standalone CMake consumer project
+- Workflow examples and regression tests
+- Interactive terminal UI
 
 This repository is published to demonstrate Cyphra CLI’s application architecture, tooling, tests, examples, and package-consumer design. It should not be interpreted as a complete commercial release.
 
 ## Notes For Reviewers
 
-This repository demonstrates:
+This repository showcases:
 
-- CMake package consumption against a separately installed dependency
-- CLI command structure and output design
-- workflow DSL parsing, lowering, and runtime orchestration
-- examples, docs, and local developer ergonomics
-- regression-style tests and fixtures at the application layer
-- a clean repository split between a public application repo and a private core Engine
-- public-safe documentation around a protected implementation boundary
+- modern C++ application architecture
+- package-based dependency management with CMake
+- CLI and terminal UI design
+- workflow DSL implementation
+- application-layer testing
+- developer tooling and documentation
+- clean separation between public application code and a private engine package
 
 For the full project map and architecture context, start with [`roadscript-docs`](https://github.com/Roadscript-Studio/roadscript-docs).
+
+## Design Goals
+
+Cyphra CLI is designed around several engineering principles:
+
+- modular application architecture
+- package-oriented dependency boundaries
+- reproducible command-line workflows
+- clear separation between public tooling and private implementation
+- developer-first ergonomics
 
 ## Related Repositories
 
