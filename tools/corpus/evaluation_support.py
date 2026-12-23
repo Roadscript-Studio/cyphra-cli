@@ -17,6 +17,7 @@ CLASSIFICATION_RECOVERY_FAILURE = "recovery_failure"
 CLASSIFICATION_RUNTIME_FAILURE = "runtime_failure"
 
 EXPECTED_REJECTION_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("message is too long", "capacity_limit"),
     ("mosaic input too small", "mosaic_input_too_small"),
     ("minimum supported dimension", "mosaic_input_too_small"),
     ("metadata cell too small", "metadata_cell_too_small"),

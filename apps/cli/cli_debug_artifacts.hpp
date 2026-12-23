@@ -29,6 +29,8 @@ namespace roadscript::cli {
         const std::string &path,
         const std::string &payload,
         std::string_view label,
-        std::string &error
+        std::string &error,
+        bool replaceExisting,
+        bool &destinationExisted
     );
 } // namespace roadscript::cli

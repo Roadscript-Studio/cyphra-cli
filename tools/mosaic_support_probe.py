@@ -278,6 +278,7 @@ def evaluate_probe_case(
     embed_command = [
         str(rse_path),
         "embed",
+        "--overwrite",
         "--protocol",
         "mosaic",
         "--in",
@@ -333,6 +334,7 @@ def evaluate_probe_case(
     verify_command = [
         str(rse_path),
         "verify",
+        "--overwrite",
         "--protocol",
         "mosaic",
         "--in",

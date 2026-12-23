@@ -324,8 +324,10 @@ namespace roadscript::cli::dsl {
                         return true;
                     }
                     case CommandField::KeyFile:
+                        command.options.keyFileGiven = true;
                         return assignStringField(field, command.options.keyFilePath, CommandFieldTarget::KeyFilePath, bindings);
                     case CommandField::KeyEnv:
+                        command.options.keyEnvGiven = true;
                         return assignStringField(field, command.options.keyEnvName, CommandFieldTarget::KeyEnvName, bindings);
                     case CommandField::Protocol:
                         return assignProtocolField(field, command.options.protocol);
@@ -341,6 +343,8 @@ namespace roadscript::cli::dsl {
                         return assignStringField(field, command.options.debugSvgPath, CommandFieldTarget::DebugSvgPath, bindings);
                     case CommandField::Json:
                         return assignBooleanField(field, command.options.json, "json");
+                    case CommandField::Overwrite:
+                        return assignBooleanField(field, command.options.overwrite, "overwrite");
                     case CommandField::MaxPixels:
                         return assignPositiveIntegerField(field, command.options.maxPixels);
                     case CommandField::MaxWidth:

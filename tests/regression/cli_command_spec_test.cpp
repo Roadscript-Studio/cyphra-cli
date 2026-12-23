@@ -38,7 +38,7 @@ int main() {
         fields.insert(fieldSpec.field);
         if (int rc = require(!fieldSpec.dslName.empty(), "field spec missing DSL name")) return rc;
     }
-    if (int rc = require(fields.size() == 17u, "expected seventeen field specs")) return rc;
+    if (int rc = require(fields.size() == 18u, "expected eighteen field specs")) return rc;
     if (int rc = require(parseDslFieldName("in") == CommandField::In, "missing in field")) return rc;
     if (int rc = require(parseDslFieldName("out") == CommandField::Out, "missing out field")) return rc;
     if (int rc = require(parseDslFieldName("msg_block") == CommandField::MsgBlock, "missing msg_block field")) return rc;

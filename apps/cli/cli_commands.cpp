@@ -1,10 +1,16 @@
 #include "cli_commands.hpp"
 
 #include "cli_debug_artifacts.hpp"
+#include "cli_diagnostics.hpp"
 #include "cli_dsl_runtime.hpp"
+#include "cli_failure.hpp"
+#include "cli_file_safety.hpp"
+#include "cli_image_io.hpp"
 #include "cli_ir_validation.hpp"
 #include "cli_parse.hpp"
 #include "cli_print.hpp"
+#include "cli_report.hpp"
+#include "cli_text_safety.hpp"
 
 #include "roadscript/watermark/api.hpp"
 #include "roadscript/watermark/core.hpp"
@@ -16,12 +22,15 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace roadscript::cli {
     namespace {
@@ -50,11 +59,140 @@ namespace roadscript::cli {
 
         namespace fs = std::filesystem;
 
-        cv::Mat loadImageUnchanged(const std::string &path) {
-            if (!fs::exists(path) || !fs::is_regular_file(path)) {
-                return {};
+        std::string loadFailureMessage(ImageLoadStatus status, const std::string &path) {
+            const std::string base = "failed to load input image: " + path;
+            switch (status) {
+                case ImageLoadStatus::NotFound:
+                    return base + " (the file does not exist)";
+                case ImageLoadStatus::NotAFile:
+                    return base + " (not a regular file)";
+                default:
+                    return base + " (not a readable image in a supported format)";
             }
-            return cv::imread(path, cv::IMREAD_UNCHANGED);
+        }
+
+        int reportLoadFailure(bool jsonMode, const LoadedImage &loaded, const std::string &path,
+                              const std::string &example) {
+            if (allocationFailed()) {
+                return reportOutOfMemory(jsonMode, "Nothing was written.");
+            }
+            const std::string_view code = loaded.status == ImageLoadStatus::NotFound
+                ? error_code::kInputNotFound
+                : error_code::kInvalidImage;
+            reportFailure(jsonMode, code, loadFailureMessage(loaded.status, path));
+            if (!jsonMode) {
+                printTryLine(std::cerr, example);
+            }
+            return 1;
+        }
+
+        // Refuses any command whose outputs would land on a file it reads, on another of its outputs, on a file the
+        // surrounding workflow depends on, or (for diagnostic output) on a picture.
+        std::optional<std::string> findPathConflict(const CommandIR &command) {
+            const CommonOptions &options = command.options;
+            struct Target {
+                const char *name;
+                const std::string *path;
+                bool diagnostic;
+            };
+            std::vector<Target> targets;
+            if (commandAllowsOutput(command.kind)) {
+                targets.push_back({"--out", &options.outputPath, false});
+            }
+            targets.push_back({"--debug-json", &options.debugJsonPath, true});
+            targets.push_back({"--debug-svg", &options.debugSvgPath, true});
+
+            for (std::size_t i = 0; i < targets.size(); ++i) {
+                const Target &target = targets[i];
+                const std::string &path = *target.path;
+                if (path.empty()) {
+                    continue;
+                }
+                const std::string prefix = std::string(target.name) + " " + path + " ";
+                if (pathsReferToSameFile(path, options.inputPath)) {
+                    return prefix + "is the input image. Choose a different path; the original is never overwritten.";
+                }
+                if (pathsReferToSameFile(path, options.keyFilePath)) {
+                    return prefix + "is the key file. Choose a different path.";
+                }
+                for (std::size_t k = 0; k < i; ++k) {
+                    if (pathsReferToSameFile(path, *targets[k].path)) {
+                        return prefix + "is also the " + targets[k].name + " path. Choose a different path.";
+                    }
+                }
+                for (const std::string &written : options.repeatedOutputs) {
+                    if (pathsReferToSameFile(path, written)) {
+                        return prefix + "was already written by this workflow step. Each pass of a loop needs its own "
+                                        "output path.";
+                    }
+                }
+                for (const std::string &used : options.protectedPaths) {
+                    if (pathsReferToSameFile(path, used)) {
+                        return prefix + "is a file this workflow already uses. Choose a different path.";
+                    }
+                }
+                if (target.diagnostic && looksLikeImageFile(path)) {
+                    return prefix + "is an image file. Diagnostic output never replaces an image.";
+                }
+            }
+            return std::nullopt;
+        }
+
+        // A file that is already at a destination is replaced only with permission. Checked before any processing
+        // starts, and enforced again at the moment each file is published.
+        std::optional<std::string> findExistingOutput(const CommandIR &command, std::string &note) {
+            const CommonOptions &options = command.options;
+            struct Target {
+                const char *name;
+                const std::string *path;
+            };
+            std::vector<Target> targets;
+            if (commandAllowsOutput(command.kind)) {
+                targets.push_back({"--out", &options.outputPath});
+            }
+            targets.push_back({"--debug-json", &options.debugJsonPath});
+            targets.push_back({"--debug-svg", &options.debugSvgPath});
+
+            for (const Target &target : targets) {
+                const std::string &path = *target.path;
+                std::error_code ec;
+                if (path.empty() || !fs::is_regular_file(resolveDestinationPath(path), ec)) {
+                    continue; // new, or a device or pipe
+                }
+                const std::string what = std::string(target.name) + " " + path + " ";
+                for (const std::string &written : options.earlierOutputs) {
+                    if (!options.overwrite && pathsReferToSameFile(path, written)) {
+                        note = "Add `overwrite: true` to the later step if it is meant to replace that file.";
+                        return what + "was already written by an earlier step of this workflow.";
+                    }
+                }
+                if (!options.overwrite && !options.overwriteExisting) {
+                    note = options.inWorkflow
+                        ? "Add `overwrite: true` to the step, run with --overwrite, or choose another path."
+                        : "Add --overwrite to replace it, or choose another path.";
+                    return what + "already exists.";
+                }
+            }
+            return std::nullopt;
+        }
+
+        bool mayReplace(const CommonOptions &options) {
+            return options.overwrite || options.overwriteExisting;
+        }
+
+        std::string fileExtension(const std::string &path) {
+            return fs::path(path).extension().string();
+        }
+
+        bool canEncodeTo(const std::string &path) {
+            if (fileExtension(path).empty()) {
+                return false;
+            }
+            try {
+                return cv::haveImageWriter(path);
+            } catch (const cv::Exception &) {
+                return false;
+            }
         }
 
         cv::Mat ensureBGRA(const cv::Mat &image) {
@@ -97,6 +235,43 @@ namespace roadscript::cli {
             }
         }
 
+        struct VerificationOutcome {
+            bool passed = false;
+            bool outOfMemory = false;
+            std::string detail;
+            double milliseconds = 0.0;
+        };
+
+        // Recovers the message from the encoded file itself, with the settings it was embedded with and nothing else.
+        VerificationOutcome verifyEncodedFile(const std::string &path, const CommonOptions &options) {
+            VerificationOutcome outcome;
+            const auto start = std::chrono::steady_clock::now();
+            const LoadedImage written = loadOrientedImage(path);
+            if (written.status != ImageLoadStatus::Ok) {
+                outcome.detail = "the encoded file could not be read back";
+                outcome.outOfMemory = allocationFailed();
+            } else {
+                roadscript::watermark::DecodeOptions decodeOptions;
+                decodeOptions.protocol = options.protocol;
+                decodeOptions.step = options.step;
+                decodeOptions.key = options.key;
+                decodeOptions.useKeyedSpatialShuffle = usesKeyedShuffle(options.layout);
+                decodeOptions.enableStepSearch = false;
+                const auto decoded =
+                    roadscript::watermark::decodeFromBGR(ensureBGR(written.image), decodeOptions);
+                outcome.passed = decoded.ok && decoded.message == options.message;
+                if (!outcome.passed) {
+                    outcome.outOfMemory = allocationFailed() || mentionsAllocationFailure(decoded.reason);
+                    outcome.detail = decoded.ok
+                        ? "the recovered message differs from the original"
+                        : "recovery failed: " + (decoded.failureReason.empty() ? decoded.reason : decoded.failureReason);
+                }
+            }
+            outcome.milliseconds = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            return outcome;
+        }
+
         roadscript::watermark::BGRAView makeView(const cv::Mat &image) {
             return roadscript::watermark::BGRAView{
                 image.ptr<std::uint8_t>(),
@@ -115,46 +290,150 @@ namespace roadscript::cli {
             };
         }
 
-        int reportCommandError(bool jsonMode, const std::string &message) {
-            if (jsonMode) {
-                printJsonError(std::cout, message);
-            } else {
-                printHumanError(std::cerr, message);
-            }
-            return 1;
+        double millisecondsSince(std::chrono::steady_clock::time_point start) {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         }
+
+        std::string formatSeconds(double milliseconds) {
+            char text[32];
+            std::snprintf(text, sizeof text, "%.2f s", milliseconds / 1000.0);
+            return text;
+        }
+
+        // Only what differs from the defaults; nothing when everything is default.
+        std::string describeSettings(const CommonOptions &options, LayoutMode usualLayout) {
+            std::string text;
+            const auto add = [&text](const std::string &part) { text += (text.empty() ? "" : ", ") + part; };
+            if (options.step != 30.0f) {
+                char step[32];
+                std::snprintf(step, sizeof step, "step %g", static_cast<double>(options.step));
+                add(step);
+            }
+            if (options.layout != usualLayout) {
+                add(layoutToString(options.layout) + " layout");
+            }
+            if (options.enableStepSearch) {
+                add("step search");
+            }
+            return text;
+        }
+
+        constexpr const char *kIncompleteWarning =
+            "The JPEG file is incomplete (it ends before its end-of-image marker), so part of the picture is missing.";
+
+        // A recovery that ran to the end and found nothing. Anything else the Engine reports is shown as it is.
+        bool foundNothing(const std::string &failureReason) {
+            for (const char *known : {"no_header", "wrong_key_or_corrupted", "no_valid_decode", "invalid_header",
+                                      "crc_mismatch", "payload_extract_failed", "unreasonable_length",
+                                      "metadata_not_recovered"}) {
+                if (failureReason == known) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        std::string bytesText(unsigned long long count) {
+            return formatCount(count) + (count == 1 ? " byte" : " bytes");
+        }
+
+        int reportTooLong(const CommonOptions &options, std::size_t messageBytes, int maximum, int width, int height) {
+            // JSON keeps its wording as it was; on screen the dimensions are written as everywhere else.
+            const std::string size = std::to_string(width) + (options.json ? " x " : " \u00d7 ") + std::to_string(height);
+            if (maximum == 0) {
+                return reportFailure(options.json, error_code::kCapacity,
+                                     "this image is too small to hold a message (" + size + ").");
+            }
+            return reportFailure(options.json, error_code::kCapacity,
+                                 "the message is too long for this image: " + std::to_string(messageBytes) +
+                                     " bytes, and a " + size + " image holds at most " + std::to_string(maximum) + ".",
+                                 "Shorten the message or use a larger image.");
+        }
+
+        // How the Engine says that a message is too long for Mosaic's cells on this image.
+        bool isMosaicCapacityError(const std::string &error) {
+            return error.find("fragment packet") != std::string::npos ||
+                error.find("fragment payload too large") != std::string::npos;
+        }
+
+        constexpr const char *kMosaicTooLong =
+            "the message is too long for a Mosaic watermark on this image.";
+        constexpr const char *kMosaicTooLongNote =
+            "Shorten the message, use a larger image, or use the default classic protocol.";
 
         int cmdInfo(CommandIR &command, std::string_view argv0) {
             CommonOptions &options = command.options;
-            if (resolveCommandKeySource(command) != 0) {
-                return 1;
-            }
-            if (validateCommandRequirements(command, argv0) != 0) {
-                return 1;
+            if (resolveCommandKeySource(command) != 0 || validateCommandRequirements(command, argv0) != 0) {
+                return kExitUsage;
             }
 
-            cv::Mat image = loadImageUnchanged(options.inputPath);
-            if (image.empty()) {
-                if (options.json) {
-                    printJsonError(std::cout, "failed to load input image: " + options.inputPath);
-                } else {
-                    printHumanError(std::cerr, "failed to load input image: " + options.inputPath);
-                    printTryLine(std::cerr, std::string(argv0) + " info --in input.jpg");
+            const bool incomplete = jpegIsIncomplete(options.inputPath);
+            const LoadedImage loaded = loadOrientedImage(options.inputPath);
+            if (loaded.status != ImageLoadStatus::Ok) {
+                return reportLoadFailure(options.json, loaded, options.inputPath,
+                                         std::string(argv0) + " info --in photo.jpg");
+            }
+            const cv::Mat &image = loaded.image;
+            if (checkImageGuardrails(image, command) != 0 ||
+                (options.hasMessage && checkMessageGuardrail(options.message, command) != 0)) {
+                return kExitFailure;
+            }
+            if (incomplete && !options.json) {
+                printWarningLine(std::cerr, kIncompleteWarning);
+            }
+            const std::size_t messageBytes = options.message.size();
+
+            // What every human-readable report starts with. An incomplete file can be looked at, but nothing about its
+            // capacity is offered as usable: `embed` refuses it.
+            const auto printImageSection = [&]() {
+                printTitle(std::cout, "Image Information");
+                std::cout << "\n";
+                printSectionHeader(std::cout, "IMAGE");
+                printImageRows(std::cout, options.inputPath, image.cols, image.rows);
+                if (incomplete) {
+                    printKeyValue(std::cout, "Integrity", "incomplete (no end-of-image marker)");
                 }
-                return 1;
-            }
-            if (checkImageGuardrails(image, command) != 0) {
-                return 1;
-            }
+                std::cout << "\n";
+                printSectionHeader(std::cout, "CAPACITY");
+                printKeyValue(std::cout, "Protocol", formatProtocolLabel(options.protocol));
+            };
+            const auto printNotSuitable = [&]() {
+                printKeyValue(std::cout, "Embedding", "not suitable");
+                printTextLine(std::cout, "`embed` refuses this file, so no usable capacity is reported.");
+                if (options.hasMessage) {
+                    printKeyValue(std::cout, "Message", bytesText(messageBytes) + " (UTF-8)");
+                }
+            };
 
             if (roadscript::watermark::isMosaicProtocol(options.protocol)) {
                 const auto plan =
                     roadscript::watermark::planMosaicInfoExperimental(image.cols, image.rows);
-                const bool fits = !options.hasMessage ||
-                    static_cast<unsigned long long>(options.message.size()) <=
+                // A Classic-only Engine build answers every plan with this reason.
+                const bool available = plan.reason != "Mosaic is not included in this build";
+                // The plan's byte count is an upper bound: smaller images hold less, and the Engine does not say how
+                // much. Whether a given message fits is answered by embedding it, in memory only.
+                bool fits = plan.supported &&
+                    static_cast<unsigned long long>(messageBytes) <=
                         static_cast<unsigned long long>(plan.effectivePayloadBytes);
-                if (options.hasMessage && checkMessageGuardrail(options.message, command) != 0) {
-                    return 1;
+                if (options.hasMessage && available && fits) {
+                    cv::Mat source = ensureBGRA(image);
+                    cv::Mat trial(source.rows, source.cols, source.type());
+                    roadscript::watermark::EmbedOptions embedOptions;
+                    embedOptions.protocol = options.protocol;
+                    embedOptions.step = options.step;
+                    embedOptions.key = options.key;
+                    embedOptions.useKeyedSpatialShuffle = usesKeyedShuffle(options.layout);
+                    const auto result = roadscript::watermark::embedBGRAWithResult(
+                        makeView(source), makeViewMut(trial), options.message, embedOptions);
+                    if (!result.ok) {
+                        if (allocationFailed() || mentionsAllocationFailure(result.error)) {
+                            return reportOutOfMemory(options.json, "Nothing was written.");
+                        }
+                        if (!isMosaicCapacityError(result.error)) {
+                            return reportFailure(options.json, error_code::kProcessing, result.error);
+                        }
+                        fits = false;
+                    }
                 }
 
                 if (options.json) {
@@ -167,15 +446,10 @@ namespace roadscript::cli {
                     jsonFieldInt(std::cout, first, "height", image.rows);
                     jsonFieldDouble(std::cout, first, "step", options.step, 2);
                     jsonFieldString(std::cout, first, "layout", "mosaic-6x6-experimental");
-                    jsonFieldString(
-                        std::cout,
-                        first,
-                        "key_mode",
-                        options.key.has_value() ? "provided" : "none"
-                    );
+                    jsonFieldString(std::cout, first, "key_mode", options.key.has_value() ? "provided" : "none");
                     jsonFieldBool(std::cout, first, "experimental", true);
-                    jsonFieldBool(std::cout, first, "embed_implemented", false);
-                    jsonFieldBool(std::cout, first, "decode_implemented", false);
+                    jsonFieldBool(std::cout, first, "embed_implemented", available);
+                    jsonFieldBool(std::cout, first, "decode_implemented", available);
                     jsonFieldBool(std::cout, first, "supported", plan.supported);
                     if (!plan.reason.empty()) {
                         jsonFieldString(std::cout, first, "reason", plan.reason);
@@ -184,6 +458,7 @@ namespace roadscript::cli {
                     jsonFieldInt(std::cout, first, "overhead_bits", plan.overheadBits);
                     jsonFieldInt(std::cout, first, "effective_payload_bits", plan.effectivePayloadBits);
                     jsonFieldInt(std::cout, first, "effective_payload_bytes", plan.effectivePayloadBytes);
+                    jsonFieldBool(std::cout, first, "capacity_is_upper_bound", true);
                     jsonFieldInt(std::cout, first, "locator_cells", plan.locatorCellCount);
                     jsonFieldInt(std::cout, first, "timing_cells", plan.timingCellCount);
                     jsonFieldInt(std::cout, first, "metadata_cells", plan.metadataCellCount);
@@ -192,129 +467,51 @@ namespace roadscript::cli {
                     jsonFieldInt(std::cout, first, "fragment_count", plan.fragmentCount);
                     jsonFieldInt(std::cout, first, "source_fragment_count", plan.sourceFragmentCount);
                     jsonFieldInt(std::cout, first, "parity_count", plan.parityCount);
-                    jsonFieldBool(
-                        std::cout,
-                        first,
-                        "local_search_planned_default",
-                        plan.localSearchPlannedDefault
-                    );
+                    jsonFieldBool(std::cout, first, "local_search_planned_default", plan.localSearchPlannedDefault);
                     if (options.hasMessage) {
-                        jsonFieldInt(
-                            std::cout,
-                            first,
-                            "message_bytes",
-                            static_cast<int>(options.message.size())
-                        );
+                        jsonFieldInt(std::cout, first, "message_bytes", static_cast<int>(messageBytes));
                         jsonFieldBool(std::cout, first, "fits", fits);
+                    }
+                    if (incomplete) {
+                        jsonFieldBool(std::cout, first, "input_incomplete", true);
                     }
                     std::cout << "\n}\n";
                     return 0;
                 }
 
-                printSectionHeader(std::cout, "Mosaic Info");
-                printKeyValue(std::cout, "Input", options.inputPath);
-                printKeyValue(std::cout, "Protocol", formatProtocolLabel(options.protocol));
-                printKeyValue(std::cout, "Status", "experimental planning only");
-                printKeyValue(std::cout, "Embed/decode", "not implemented yet");
+                printImageSection();
+                if (incomplete) {
+                    printNotSuitable();
+                    return 0;
+                }
+                printKeyValue(std::cout, "Embed and extract", available ? "available (experimental)" : "not in this build");
                 printKeyValue(std::cout, "Supported", formatBoolYesNo(plan.supported));
-                printKeyValue(
-                    std::cout,
-                    "Support envelope",
-                    plan.supported ? "inside current conservative Mosaic minimum" : "outside current conservative Mosaic minimum"
-                );
-                printKeyValue(
-                    std::cout,
-                    "Minimum dimension",
-                    roadscript::watermark::MOSAIC_V2_MIN_SUPPORTED_DIMENSION
-                );
+                printKeyValue(std::cout, "Minimum dimension",
+                              std::to_string(roadscript::watermark::MOSAIC_V2_MIN_SUPPORTED_DIMENSION) +
+                                  " px on each side");
                 if (!plan.reason.empty()) {
                     printKeyValue(std::cout, "Reason", plan.reason);
                 }
-                printKeyValue(std::cout, "Width", image.cols);
-                printKeyValue(std::cout, "Height", image.rows);
-                printKeyValue(std::cout, "Layout", "mosaic-6x6-experimental");
-                printKeyValue(std::cout, "Raw capacity bits", plan.rawUsableCapacityBits);
-                printKeyValue(std::cout, "Overhead bits", plan.overheadBits);
-                printKeyValue(std::cout, "Payload bits", plan.effectivePayloadBits);
-                printKeyValue(std::cout, "Payload bytes", plan.effectivePayloadBytes);
-                printKeyValue(std::cout, "Locator cells", plan.locatorCellCount);
-                printKeyValue(std::cout, "Timing cells", plan.timingCellCount);
-                printKeyValue(std::cout, "Metadata cells", plan.metadataCellCount);
-                printKeyValue(std::cout, "Metadata copies", plan.metadataCopies);
-                printKeyValue(std::cout, "Data cells", plan.dataCellCount);
-                printKeyValue(std::cout, "Fragment count", plan.fragmentCount);
-                printKeyValue(std::cout, "Source fragments", plan.sourceFragmentCount);
-                printKeyValue(std::cout, "Parity count", plan.parityCount);
-                printKeyValue(std::cout, "Local search", formatBoolOnOff(plan.localSearchPlannedDefault));
+                if (plan.supported) {
+                    printKeyValue(std::cout, "Usable message",
+                                  "up to " + bytesText(static_cast<unsigned long long>(plan.effectivePayloadBytes)) +
+                                      "; smaller images hold less");
+                }
                 if (options.hasMessage) {
-                    printKeyValue(std::cout, "Message bytes", options.message.size());
+                    printKeyValue(std::cout, "Message", bytesText(messageBytes) + " (UTF-8)");
                     printKeyValue(std::cout, "Fits", formatBoolYesNo(fits));
+                    if (available && plan.supported) {
+                        printTextLine(std::cout, "Mosaic capacity is an upper bound; fit is checked by embedding in "
+                                                 "memory. Nothing is written.");
+                    }
                 }
                 return 0;
             }
 
-            const int capacityBits = roadscript::watermark::capacityBitsForBGRA(
-                image.cols,
-                image.rows,
-                usesKeyedShuffle(options.layout)
-            );
-            const int capacityBytes = capacityBits / 8;
-
-            if (options.hasMessage) {
-                if (checkMessageGuardrail(options.message, command) != 0) {
-                    return 1;
-                }
-                const auto plan = roadscript::watermark::planClassicMessage(
-                    options.message,
-                    options.key.has_value()
-                );
-                const std::size_t messageBytes = options.message.size();
-                const int requiredBits = plan.requiredBits;
-                const double utilization = capacityBits > 0
-                    ? (100.0 * static_cast<double>(requiredBits) / static_cast<double>(capacityBits))
-                    : 0.0;
-
-                if (options.json) {
-                    bool first = true;
-                    std::cout << "{\n";
-                    jsonFieldString(std::cout, first, "status", "OK");
-                    jsonFieldString(std::cout, first, "input", options.inputPath);
-                    jsonFieldString(std::cout, first, "protocol", protocolToString(options.protocol));
-                    jsonFieldInt(std::cout, first, "width", image.cols);
-                    jsonFieldInt(std::cout, first, "height", image.rows);
-                    jsonFieldDouble(std::cout, first, "step", options.step, 2);
-                    jsonFieldString(std::cout, first, "layout", layoutToString(options.layout));
-                    jsonFieldString(
-                        std::cout,
-                        first,
-                        "key_mode",
-                        options.key.has_value() ? "provided" : "none"
-                    );
-                    jsonFieldInt(std::cout, first, "capacity_bits", capacityBits);
-                    jsonFieldInt(std::cout, first, "capacity_bytes", capacityBytes);
-                    jsonFieldInt(std::cout, first, "message_bytes", static_cast<int>(messageBytes));
-                    jsonFieldInt(std::cout, first, "required_bits", requiredBits);
-                    jsonFieldDouble(std::cout, first, "utilization_percent", utilization, 2);
-                    jsonFieldBool(std::cout, first, "fits", requiredBits <= capacityBits);
-                    std::cout << "\n}\n";
-                    return 0;
-                }
-
-                printSectionHeader(std::cout, "Classic Info");
-                printKeyValue(std::cout, "Input", options.inputPath);
-                printKeyValue(std::cout, "Protocol", formatProtocolLabel(options.protocol));
-                printKeyValue(std::cout, "Width", image.cols);
-                printKeyValue(std::cout, "Height", image.rows);
-                printKeyValue(std::cout, "Step", options.step, 2);
-                printKeyValue(std::cout, "Layout", layoutToString(options.layout));
-                printKeyValue(std::cout, "Capacity bits", capacityBits);
-                printKeyValue(std::cout, "Capacity bytes", capacityBytes);
-                printKeyValue(std::cout, "Message bytes", messageBytes);
-                printKeyValue(std::cout, "Required bits", requiredBits);
-                printKeyValue(std::cout, "Utilization %", utilization, 2);
-                printKeyValue(std::cout, "Fits", formatBoolYesNo(requiredBits <= capacityBits));
-                return 0;
-            }
+            const ClassicCapacity capacity =
+                classicCapacity(image.cols, image.rows, usesKeyedShuffle(options.layout));
+            const std::size_t encodedBytes = messageBytes + static_cast<std::size_t>(capacity.overheadBytes);
+            const bool fits = messageBytes <= static_cast<std::size_t>(capacity.maxMessageBytes);
 
             if (options.json) {
                 bool first = true;
@@ -326,70 +523,133 @@ namespace roadscript::cli {
                 jsonFieldInt(std::cout, first, "height", image.rows);
                 jsonFieldDouble(std::cout, first, "step", options.step, 2);
                 jsonFieldString(std::cout, first, "layout", layoutToString(options.layout));
-                jsonFieldString(
-                    std::cout,
-                    first,
-                    "key_mode",
-                    options.key.has_value() ? "provided" : "none"
-                );
-                jsonFieldInt(std::cout, first, "capacity_bits", capacityBits);
-                jsonFieldInt(std::cout, first, "capacity_bytes", capacityBytes);
+                jsonFieldString(std::cout, first, "key_mode", options.key.has_value() ? "provided" : "none");
+                jsonFieldInt(std::cout, first, "capacity_bits", capacity.totalBits);
+                jsonFieldInt(std::cout, first, "capacity_bytes", capacity.totalBytes);
+                jsonFieldInt(std::cout, first, "overhead_bytes", capacity.overheadBytes);
+                jsonFieldInt(std::cout, first, "max_message_bytes", capacity.maxMessageBytes);
+                if (options.hasMessage) {
+                    const double utilization = capacity.totalBits > 0
+                        ? 800.0 * static_cast<double>(encodedBytes) / static_cast<double>(capacity.totalBits)
+                        : 0.0;
+                    jsonFieldInt(std::cout, first, "message_bytes", static_cast<int>(messageBytes));
+                    jsonFieldInt(std::cout, first, "encoded_bytes", static_cast<int>(encodedBytes));
+                    jsonFieldInt(std::cout, first, "required_bits", static_cast<int>(encodedBytes * 8));
+                    jsonFieldDouble(std::cout, first, "utilization_percent", utilization, 2);
+                    jsonFieldBool(std::cout, first, "fits", fits);
+                }
+                if (incomplete) {
+                    jsonFieldBool(std::cout, first, "input_incomplete", true);
+                }
                 std::cout << "\n}\n";
                 return 0;
             }
 
-            printSectionHeader(std::cout, "Classic Info");
-            printKeyValue(std::cout, "Input", options.inputPath);
-            printKeyValue(std::cout, "Protocol", formatProtocolLabel(options.protocol));
-            printKeyValue(std::cout, "Width", image.cols);
-            printKeyValue(std::cout, "Height", image.rows);
-            printKeyValue(std::cout, "Step", options.step, 2);
-            printKeyValue(std::cout, "Layout", layoutToString(options.layout));
-            printKeyValue(std::cout, "Capacity bits", capacityBits);
-            printKeyValue(std::cout, "Capacity bytes", capacityBytes);
-
+            printImageSection();
+            if (const std::string settings = describeSettings(options, LayoutMode::CenterRing); !settings.empty()) {
+                printKeyValue(std::cout, "Settings", settings);
+            }
+            if (incomplete) {
+                printNotSuitable();
+                return 0;
+            }
+            printKeyValue(std::cout, "Usable message",
+                          bytesText(static_cast<unsigned long long>(capacity.maxMessageBytes)));
+            printKeyValue(std::cout, "Encoded capacity",
+                          bytesText(static_cast<unsigned long long>(capacity.totalBytes)));
+            printKeyValue(std::cout, "Protocol overhead",
+                          bytesText(static_cast<unsigned long long>(capacity.overheadBytes)));
+            if (options.hasMessage) {
+                printKeyValue(std::cout, "Message", bytesText(messageBytes) + " (UTF-8)");
+                // Over the protocol's own length limit a huge image still has room, so a percentage would mislead.
+                const bool overProtocolLimit =
+                    !fits && static_cast<long long>(encodedBytes) * 8 <= capacity.totalBits;
+                if (!overProtocolLimit) {
+                    printKeyValue(std::cout, "Capacity used",
+                                  formatCapacityUsed(static_cast<long long>(encodedBytes) * 8, capacity.totalBits,
+                                                     messageBytes == 0, fits));
+                }
+                printKeyValue(std::cout, "Fits", formatBoolYesNo(fits));
+            }
             return 0;
         }
 
         int cmdEmbed(CommandIR &command, std::string_view argv0) {
+            const auto start = std::chrono::steady_clock::now();
             CommonOptions &options = command.options;
-            if (resolveCommandKeySource(command) != 0) {
-                return 1;
-            }
-            if (validateCommandRequirements(command, argv0) != 0) {
-                return 1;
+            if (resolveCommandKeySource(command) != 0 || validateCommandRequirements(command, argv0) != 0) {
+                return kExitUsage;
             }
 
-            cv::Mat inputImage = loadImageUnchanged(options.inputPath);
-            if (inputImage.empty()) {
-                if (options.json) {
-                    return reportCommandError(options.json, "failed to load input image: " + options.inputPath);
-                }
-                printHumanError(std::cerr, "failed to load input image: " + options.inputPath);
-                printTryLine(
-                    std::cerr,
-                    std::string(argv0) + " embed --in input.jpg --out output.png --msg-block \"hello\""
+            // Every destination is checked before any work starts.
+            if (const auto conflict = findPathConflict(command)) {
+                return reportFailure(options.json, error_code::kPathConflict, *conflict);
+            }
+            const std::string destination = resolveDestinationPath(options.outputPath);
+            if (const auto problem = destinationProblem(destination)) {
+                return reportFailure(options.json, error_code::kOutputWrite,
+                                     "cannot write " + options.outputPath + ": " + *problem);
+            }
+            if (!canEncodeTo(options.outputPath)) {
+                return reportFailure(
+                    options.json,
+                    error_code::kUnsupportedOutput,
+                    "cannot write " + options.outputPath + ": unsupported output format. Use .png, .jpg or .webp."
                 );
-                return 1;
             }
-            if (checkImageGuardrails(inputImage, command) != 0) {
-                return 1;
+            std::string existingNote;
+            if (const auto existing = findExistingOutput(command, existingNote)) {
+                return reportFailure(options.json, error_code::kOutputExists, *existing, existingNote);
             }
-            if (checkMessageGuardrail(options.message, command) != 0) {
-                return 1;
+            if (jpegIsIncomplete(options.inputPath)) {
+                return reportFailure(
+                    options.json,
+                    error_code::kIncompleteImage,
+                    "the input image is incomplete: " + options.inputPath + " ends before its end-of-image marker, "
+                    "so part of the picture is missing. Nothing was written.",
+                    "Get a complete copy. If the whole picture does show elsewhere, save it again and retry."
+                );
+            }
+
+            Stages stages(options);
+            stages.reading(fileSizeOrZero(options.inputPath));
+            const LoadedImage loaded = loadOrientedImage(options.inputPath);
+            if (loaded.status != ImageLoadStatus::Ok) {
+                return reportLoadFailure(
+                    options.json,
+                    loaded,
+                    options.inputPath,
+                    std::string(argv0) + " embed --in photo.jpg --out marked.png --message \"hello\""
+                );
+            }
+            const cv::Mat &inputImage = loaded.image;
+            if (checkImageGuardrails(inputImage, command) != 0 ||
+                checkMessageGuardrail(options.message, command) != 0) {
+                return kExitFailure;
+            }
+
+            const bool mosaic = roadscript::watermark::isMosaicProtocol(options.protocol);
+            const ClassicCapacity capacity =
+                classicCapacity(inputImage.cols, inputImage.rows, usesKeyedShuffle(options.layout));
+            if (!mosaic && options.message.size() > static_cast<std::size_t>(capacity.maxMessageBytes)) {
+                return reportTooLong(options, options.message.size(), capacity.maxMessageBytes,
+                                     inputImage.cols, inputImage.rows);
             }
 
             cv::Mat inputBGRA;
             try {
                 inputBGRA = ensureBGRA(inputImage);
-            } catch (const std::exception &e) {
-                return reportCommandError(options.json, e.what());
+            } catch (const std::runtime_error &e) {
+                return reportFailure(options.json, error_code::kInvalidImage,
+                                     std::string(e.what()) + " (8-bit grayscale, color or color with alpha only)");
             }
 
             const int width = inputBGRA.cols;
             const int height = inputBGRA.rows;
+            stages.setImage(width, height);
 
             cv::Mat outputBGRA(inputBGRA.rows, inputBGRA.cols, inputBGRA.type());
+            stages.begin("Embedding watermark");
             const auto embedStart = std::chrono::steady_clock::now();
             roadscript::watermark::EmbedOptions embedOptions;
             embedOptions.protocol = options.protocol;
@@ -405,45 +665,88 @@ namespace roadscript::cli {
             );
             const auto embedEnd = std::chrono::steady_clock::now();
             if (!embedResult.ok) {
-                if (options.json) {
-                    printJsonError(
-                        std::cout,
-                        embedResult.error.empty() ? "embedBGRA failed." : embedResult.error
-                    );
-                } else {
-                    printHumanError(
-                        std::cerr,
-                        embedResult.error.empty() ? "embedBGRA failed." : embedResult.error
-                    );
+                if (allocationFailed() || mentionsAllocationFailure(embedResult.error)) {
+                    return reportOutOfMemory(options.json, "Nothing was written.");
                 }
-                return 1;
+                if (mosaic && isMosaicCapacityError(embedResult.error)) {
+                    return reportFailure(options.json, error_code::kCapacity, kMosaicTooLong, kMosaicTooLongNote);
+                }
+                return reportFailure(
+                    options.json,
+                    error_code::kProcessing,
+                    embedResult.error.empty() ? "embedBGRA failed." : embedResult.error
+                );
             }
 
-            cv::Mat inputBGR;
-            cv::Mat outputBGR;
-            try {
-                inputBGR = ensureBGR(inputImage);
-                outputBGR = ensureBGR(outputBGRA);
-            } catch (const std::exception &e) {
-                return reportCommandError(options.json, e.what());
-            }
-
-            const double snr = roadscript::watermark::SNRRatio(inputBGR, outputBGR);
+            const double snr = roadscript::watermark::SNRRatio(ensureBGR(inputImage), ensureBGR(outputBGRA));
             const double embedTimeMs =
                 std::chrono::duration<double, std::milli>(embedEnd - embedStart).count();
             const std::string embedLayout =
-                roadscript::watermark::isMosaicProtocol(options.protocol)
-                    ? "mosaic-6x6-experimental"
-                    : layoutToString(options.layout);
+                mosaic ? "mosaic-6x6-experimental" : layoutToString(options.layout);
             const int reportedCapacityBits = embedResult.capacityBits;
             const int reportedCapacityBytes = reportedCapacityBits / 8;
             const int reportedRequiredBits = embedResult.requiredBits;
             const double reportedUtilization = embedResult.utilizationPercent;
             const bool reportedFits = reportedRequiredBits <= reportedCapacityBits;
 
-            if (!cv::imwrite(options.outputPath, outputBGRA)) {
-                return reportCommandError(options.json, "failed to save output image: " + options.outputPath);
+            // Encode into a temporary file next to the destination, recover the message from that file, and only then
+            // move it into place. An existing destination is untouched unless all of this succeeds.
+            const std::string extension = fileExtension(options.outputPath);
+            const std::string saveFailure = "failed to save output image: " + options.outputPath;
+            stages.begin("Encoding output");
+            std::vector<unsigned char> encoded;
+            bool encodedOk = false;
+            try {
+                encodedOk = cv::imencode(extension, outputBGRA, encoded);
+            } catch (const cv::Exception &e) {
+                if (allocationFailed() || e.code == cv::Error::StsNoMem) {
+                    return reportOutOfMemory(options.json, "Nothing was written.");
+                }
             }
+            if (allocationFailed()) {
+                return reportOutOfMemory(options.json, "Nothing was written.");
+            }
+            if (!encodedOk || encoded.empty()) {
+                return reportFailure(options.json, error_code::kUnsupportedOutput,
+                                     saveFailure + " (the image could not be encoded as " + extension + ")");
+            }
+
+            AtomicFile output(destination, extension);
+            std::string writeError;
+            if (!output.write(encoded.data(), encoded.size(), writeError)) {
+                return reportFailure(options.json, error_code::kOutputWrite, saveFailure + " (" + writeError + ")");
+            }
+            const std::uintmax_t outputBytes = encoded.size();
+            std::vector<unsigned char>().swap(encoded);
+            outputBGRA.release();
+
+            stages.begin("Verifying watermark");
+            const VerificationOutcome verification = verifyEncodedFile(output.temporaryPath(), options);
+            if (verification.outOfMemory) {
+                return reportOutOfMemory(options.json, "The output could not be verified, so nothing was written.");
+            }
+            if (!verification.passed) {
+                return reportFailure(
+                    options.json,
+                    error_code::kVerification,
+                    "verification failed: the message could not be recovered from the encoded " + extension +
+                        " output (" + verification.detail + "). No output was written.",
+                    "Your settings were not changed. The default step (30) and lossless PNG output are the most reliable."
+                );
+            }
+            stages.begin("Writing output");
+            switch (output.publish(mayReplace(options), writeError)) {
+                case PublishResult::Published:
+                    break;
+                case PublishResult::DestinationExists:
+                    return reportFailure(options.json, error_code::kOutputExists,
+                                         "--out " + options.outputPath + " was created while the image was being "
+                                         "processed, so it was not replaced. Nothing was written.");
+                case PublishResult::Failed:
+                    return reportFailure(options.json, error_code::kOutputWrite,
+                                         saveFailure + " (" + writeError + ")");
+            }
+            const double totalTimeMs = millisecondsSince(start);
 
             if (options.json) {
                 bool first = true;
@@ -456,86 +759,104 @@ namespace roadscript::cli {
                 jsonFieldInt(std::cout, first, "height", height);
                 jsonFieldDouble(std::cout, first, "step", options.step, 2);
                 jsonFieldString(std::cout, first, "layout", embedLayout);
-                jsonFieldString(
-                    std::cout,
-                    first,
-                    "key_mode",
-                    options.key.has_value() ? "provided" : "none"
-                );
+                jsonFieldString(std::cout, first, "key_mode", options.key.has_value() ? "provided" : "none");
                 jsonFieldInt(std::cout, first, "message_bytes", static_cast<int>(options.message.size()));
                 jsonFieldInt(std::cout, first, "capacity_bits", reportedCapacityBits);
                 jsonFieldInt(std::cout, first, "capacity_bytes", reportedCapacityBytes);
+                if (!mosaic) {
+                    jsonFieldInt(std::cout, first, "overhead_bytes", capacity.overheadBytes);
+                    jsonFieldInt(std::cout, first, "max_message_bytes", capacity.maxMessageBytes);
+                }
                 jsonFieldInt(std::cout, first, "required_bits", reportedRequiredBits);
                 jsonFieldDouble(std::cout, first, "utilization_percent", reportedUtilization, 2);
                 jsonFieldBool(std::cout, first, "fits", reportedFits);
                 emitMosaicEmbedJsonFields(std::cout, first, embedResult);
                 jsonFieldDouble(std::cout, first, "snr", snr, 2);
                 jsonFieldDouble(std::cout, first, "embed_time_ms", embedTimeMs, 2);
+                jsonFieldBool(std::cout, first, "verified", true);
+                jsonFieldDouble(std::cout, first, "verification_time_ms", verification.milliseconds, 2);
+                jsonFieldDouble(std::cout, first, "total_time_ms", totalTimeMs, 2);
                 std::cout << "\n}\n";
                 return 0;
             }
 
-            printSectionHeader(std::cout, "Embedding Result");
+            printTitle(std::cout, "Embedding Result");
+            std::cout << "\n";
+            printSectionHeader(std::cout, "SOURCE");
+            printImageRows(std::cout, options.inputPath, width, height);
+            std::cout << "\n";
+            printSectionHeader(std::cout, "WATERMARK");
             printKeyValue(std::cout, "Protocol", formatProtocolLabel(options.protocol));
-            printKeyValue(std::cout, "Input", options.inputPath);
-            printKeyValue(std::cout, "Output", options.outputPath);
-            printKeyValue(std::cout, "Width", width);
-            printKeyValue(std::cout, "Height", height);
-            printKeyValue(std::cout, "Step", options.step, 2);
-            printKeyValue(std::cout, "Layout", embedLayout);
+            if (const std::string settings = describeSettings(options, LayoutMode::CenterRing); !settings.empty()) {
+                printKeyValue(std::cout, "Settings", settings);
+            }
             printKeyValue(std::cout, "Key", options.key.has_value() ? "provided" : "none");
-            printKeyValue(std::cout, "Message bytes", options.message.size());
-            printKeyValue(std::cout, "Capacity bits", reportedCapacityBits);
-            printKeyValue(std::cout, "Capacity bytes", reportedCapacityBytes);
-            printKeyValue(std::cout, "Required bits", reportedRequiredBits);
-            printKeyValue(std::cout, "Utilization %", reportedUtilization, 2);
-            printKeyValue(std::cout, "Fits", formatBoolYesNo(reportedFits));
+            printKeyValue(std::cout, "Message size",
+                          bytesText(options.message.size()) + " (UTF-8" +
+                              (mosaic ? std::string()
+                                      : ", +" + std::to_string(capacity.overheadBytes) + "-byte overhead") +
+                              ")");
+            // Mosaic's usable capacity for one image is not known exactly, so neither figure is shown for it.
+            if (!mosaic) {
+                printKeyValue(std::cout, "Usable capacity",
+                              bytesText(static_cast<unsigned long long>(capacity.maxMessageBytes)));
+                printKeyValue(std::cout, "Capacity used",
+                              formatCapacityUsed(reportedRequiredBits, reportedCapacityBits, options.message.empty(),
+                                                 reportedFits));
+            }
             printMosaicEmbedLines(std::cout, embedResult);
-            printKeyValue(std::cout, "SNR", snr, 2);
-            printKeyValue(std::cout, "Embedding time ms", embedTimeMs, 2);
-            printKeyValue(std::cout, "Embedding", "succeeded");
+            std::cout << "\n";
+            printSectionHeader(std::cout, "RESULT");
+            printKeyValue(std::cout, "Output", displayPath(options.outputPath));
+            printKeyValue(std::cout, "Output size", formatFileSize(outputBytes));
+            char snrText[32];
+            std::snprintf(snrText, sizeof snrText, "%.2f dB", snr);
+            printKeyValue(std::cout, "SNR", snrText);
+            printKeyValue(std::cout, "Processing time", formatSeconds(totalTimeMs));
+            printKeyValue(std::cout, "Verification", "PASS");
+            std::cout << "\nWatermark successfully embedded and verified.\n";
 
             return 0;
         }
 
         int runDecodeLike(const std::string &labelPrefix, CommandIR &command, std::string_view argv0) {
+            const auto start = std::chrono::steady_clock::now();
+            const bool extracting = labelPrefix == "extract";
             CommonOptions &options = command.options;
-            if (resolveCommandKeySource(command) != 0) {
-                return 1;
-            }
-            if (validateCommandRequirements(command, argv0) != 0) {
-                return 1;
+            if (resolveCommandKeySource(command) != 0 || validateCommandRequirements(command, argv0) != 0) {
+                return kExitUsage;
             }
 
-            cv::Mat inputImage = loadImageUnchanged(options.inputPath);
-            if (inputImage.empty()) {
-                if (options.json) {
-                    printJsonError(std::cout, "failed to load input image: " + options.inputPath);
-                } else {
-                    printHumanError(std::cerr, "failed to load input image: " + options.inputPath);
-                    printTryLine(
-                        std::cerr,
-                        std::string(argv0) +
-                            (labelPrefix == "extract" ? " extract --in output.png" : " verify --in output.png")
-                    );
-                }
-                return 1;
+            if (const auto conflict = findPathConflict(command)) {
+                return reportFailure(options.json, error_code::kPathConflict, *conflict);
             }
+            std::string existingNote;
+            if (const auto existing = findExistingOutput(command, existingNote)) {
+                return reportFailure(options.json, error_code::kOutputExists, *existing, existingNote);
+            }
+
+            // An incomplete file is still read: a message recovered from it has passed its checksum.
+            const bool incomplete = jpegIsIncomplete(options.inputPath);
+            Stages stages(options);
+            stages.reading(fileSizeOrZero(options.inputPath));
+            const LoadedImage loaded = loadOrientedImage(options.inputPath);
+            if (loaded.status != ImageLoadStatus::Ok) {
+                return reportLoadFailure(options.json, loaded, options.inputPath,
+                                         std::string(argv0) + " " + labelPrefix + " --in marked.png");
+            }
+            const cv::Mat &inputImage = loaded.image;
             if (checkImageGuardrails(inputImage, command) != 0) {
-                return 1;
+                return kExitFailure;
             }
 
             cv::Mat inputBGR;
             try {
                 inputBGR = ensureBGR(inputImage);
-            } catch (const std::exception &e) {
-                if (options.json) {
-                    printJsonError(std::cout, e.what());
-                } else {
-                    printHumanError(std::cerr, e.what());
-                }
-                return 1;
+            } catch (const std::runtime_error &e) {
+                return reportFailure(options.json, error_code::kInvalidImage, e.what());
             }
+            stages.setImage(inputBGR.cols, inputBGR.rows);
+            stages.begin(extracting ? "Extracting watermark" : "Verifying watermark");
 
             const bool useKeyedShuffle = options.layout == LayoutMode::KeyedShuffle;
             const auto decodeStart = std::chrono::steady_clock::now();
@@ -555,35 +876,35 @@ namespace roadscript::cli {
                     ? decoded.layoutUsed
                     : layoutToString(options.layout);
 
-            if (!options.debugJsonPath.empty()) {
-                std::string debugWriteError;
-                const auto payload = buildMosaicDebugJson(options, decoded, inputImage, decodeLayout);
-                if (!writeDebugArtifactFile(
-                        options.debugJsonPath,
-                        payload,
-                        "debug JSON",
-                        debugWriteError
-                    )) {
-                    if (options.json) {
-                        printJsonError(std::cout, debugWriteError);
-                    } else {
-                        printHumanError(std::cerr, debugWriteError);
-                    }
-                    return 1;
-                }
+            // A search cut short by lack of memory says nothing about whether the image carries a watermark.
+            if (!decoded.ok && (allocationFailed() || mentionsAllocationFailure(decoded.reason))) {
+                return reportOutOfMemory(
+                    options.json,
+                    "Recovery did not finish, so this does not show whether the image has a watermark."
+                );
             }
-            if (!options.debugSvgPath.empty()) {
-                std::string debugWriteError;
-                const auto payload = buildMosaicDebugSvg(options, decoded, inputImage, decodeLayout);
-                if (!writeDebugArtifactFile(options.debugSvgPath, payload, "debug SVG", debugWriteError)) {
-                    if (options.json) {
-                        printJsonError(std::cout, debugWriteError);
-                    } else {
-                        printHumanError(std::cerr, debugWriteError);
-                    }
-                    return 1;
+
+            const auto writeDiagnostic = [&](const std::string &path, const std::string &payload,
+                                             const char *label) -> bool {
+                std::string error;
+                bool existed = false;
+                if (writeDebugArtifactFile(path, payload, label, error, mayReplace(options), existed)) {
+                    return true;
                 }
+                reportFailure(options.json, existed ? error_code::kOutputExists : error_code::kOutputWrite, error);
+                return false;
+            };
+            if (!options.debugJsonPath.empty() &&
+                !writeDiagnostic(options.debugJsonPath,
+                                 buildMosaicDebugJson(options, decoded, inputImage, decodeLayout), "debug JSON")) {
+                return kExitFailure;
             }
+            if (!options.debugSvgPath.empty() &&
+                !writeDiagnostic(options.debugSvgPath,
+                                 buildMosaicDebugSvg(options, decoded, inputImage, decodeLayout), "debug SVG")) {
+                return kExitFailure;
+            }
+            const double totalTimeMs = millisecondsSince(start);
 
             if (options.json) {
                 bool first = true;
@@ -591,14 +912,11 @@ namespace roadscript::cli {
                 jsonFieldString(std::cout, first, "status", decoded.ok ? "PASS" : "FAIL");
                 jsonFieldString(std::cout, first, "input", options.inputPath);
                 jsonFieldString(std::cout, first, "protocol", decoded.protocol);
+                jsonFieldInt(std::cout, first, "width", inputImage.cols);
+                jsonFieldInt(std::cout, first, "height", inputImage.rows);
                 jsonFieldDouble(std::cout, first, "step", options.step, 2);
                 jsonFieldString(std::cout, first, "layout", decodeLayout);
-                jsonFieldString(
-                    std::cout,
-                    first,
-                    "key_mode",
-                    options.key.has_value() ? "provided" : "none"
-                );
+                jsonFieldString(std::cout, first, "key_mode", options.key.has_value() ? "provided" : "none");
                 jsonFieldBool(std::cout, first, "step_search", options.enableStepSearch);
                 jsonFieldDouble(std::cout, first, "step_used", decoded.stepUsed, 2);
                 jsonFieldBool(std::cout, first, "header_detected", decoded.headerDetected);
@@ -609,76 +927,101 @@ namespace roadscript::cli {
                 jsonFieldString(std::cout, first, "layout_used", decoded.layoutUsed);
                 jsonFieldInt(std::cout, first, "decode_attempts", decoded.decodeAttempts);
                 emitMosaicDecodeJsonFields(std::cout, first, decoded);
-                if (labelPrefix == "extract") {
-                    jsonFieldDouble(std::cout, first, "extract_time_ms", decodeTimeMs, 2);
-                } else {
-                    jsonFieldDouble(std::cout, first, "verify_time_ms", decodeTimeMs, 2);
+                jsonFieldDouble(std::cout, first, extracting ? "extract_time_ms" : "verify_time_ms", decodeTimeMs, 2);
+                jsonFieldDouble(std::cout, first, "total_time_ms", totalTimeMs, 2);
+                if (incomplete) {
+                    jsonFieldBool(std::cout, first, "input_incomplete", true);
                 }
 
                 if (decoded.ok) {
                     jsonFieldString(std::cout, first, "decoded_message", decoded.message);
+                    // JSON strings are Unicode; bytes that are not valid UTF-8 are preserved here.
+                    if (!isValidUtf8(decoded.message)) {
+                        jsonFieldString(std::cout, first, "decoded_message_base64", base64Encode(decoded.message));
+                    }
                 } else {
+                    jsonFieldString(std::cout, first, "error_code", error_code::kRecoveryFailed);
                     jsonFieldString(std::cout, first, "error", decoded.reason);
                 }
 
                 std::cout << "\n}\n";
-                return decoded.ok ? 0 : 1;
+                return decoded.ok ? 0 : kExitFailure;
             }
 
-            printSectionHeader(
-                std::cout,
-                labelPrefix == "extract" ? "Payload Recovery Result" : "Verification Result"
-            );
+            if (incomplete) {
+                printWarningLine(std::cerr, kIncompleteWarning);
+            }
+            printTitle(std::cout, extracting ? "Extraction Result" : "Verification Result");
+            std::cout << "\n";
+            printSectionHeader(std::cout, "SOURCE");
+            printImageRows(std::cout, options.inputPath, inputImage.cols, inputImage.rows);
+            std::cout << "\n";
+            printSectionHeader(std::cout, "RESULT");
             printKeyValue(std::cout, "Protocol", formatProtocolLabel(options.protocol));
-            printKeyValue(std::cout, "Input", options.inputPath);
-            printKeyValue(std::cout, "Step", options.step, 2);
-            printKeyValue(std::cout, "Layout", decodeLayout);
+            if (const std::string settings = describeSettings(options, LayoutMode::Auto); !settings.empty()) {
+                printKeyValue(std::cout, "Settings", settings);
+            }
             printKeyValue(std::cout, "Key", options.key.has_value() ? "provided" : "none");
-            printKeyValue(std::cout, "Step search", formatBoolOnOff(options.enableStepSearch));
-            printKeyValue(std::cout, "Step used", decoded.stepUsed, 2);
+            if (decoded.ok && options.enableStepSearch && decoded.stepUsed != options.step) {
+                printKeyValue(std::cout, "Step used", formatNumber(decoded.stepUsed));
+            }
+            if (decoded.ok && !decoded.orientationUsed.empty() && decoded.orientationUsed != "original") {
+                printKeyValue(std::cout, "Orientation used", decoded.orientationUsed);
+            }
             if (!options.debugJsonPath.empty()) {
-                printKeyValue(std::cout, "Debug JSON", options.debugJsonPath);
+                printKeyValue(std::cout, "Debug JSON", displayPath(options.debugJsonPath));
             }
             if (!options.debugSvgPath.empty()) {
-                printKeyValue(std::cout, "Debug SVG", options.debugSvgPath);
+                printKeyValue(std::cout, "Debug SVG", displayPath(options.debugSvgPath));
             }
-
-            if (labelPrefix == "extract") {
-                printKeyValue(std::cout, "Payload recovery ms", decodeTimeMs, 2);
-                printKeyValue(std::cout, "Payload Recovery", decoded.ok ? "succeeded" : "failed");
+            printKeyValue(std::cout, "Processing time", formatSeconds(totalTimeMs));
+            if (decoded.ok) {
+                printKeyValue(std::cout, "Message size", bytesText(decoded.message.size()));
+            }
+            if (extracting) {
+                printKeyValue(std::cout, "Extraction", decoded.ok ? "succeeded" : "failed");
             } else {
-                printKeyValue(std::cout, "Payload recovery ms", decodeTimeMs, 2);
-                printKeyValue(std::cout, "Payload Recovery", decoded.ok ? "succeeded" : "failed");
                 printKeyValue(std::cout, "Verification", formatPassFail(decoded.ok));
             }
-
+            // The Mosaic counters describe a recovery; after a failed one they are only in --json and --debug-json.
             if (decoded.ok) {
                 printMosaicDecodeLines(std::cout, decoded);
-                printMultilineKeyValue(std::cout, "Recovered payload", decoded.message);
+                // Verification answers whether a watermark is there; `extract` is the command that shows what it says.
+                if (extracting) {
+                    std::cout << "\n";
+                    printSectionHeader(std::cout, "RECOVERED MESSAGE");
+                    printMessageBlock(std::cout, decoded.message);
+                } else {
+                    std::cout << "\nA recoverable watermark is present.\n";
+                }
                 return 0;
             }
 
-            printKeyValue(std::cout, "Recovery detail", decoded.reason);
-            printKeyValue(std::cout, "Failure reason", decoded.failureReason);
-            printKeyValue(std::cout, "Decode attempts", decoded.decodeAttempts);
-            printKeyValue(std::cout, "Orientation used", decoded.orientationUsed);
-            printKeyValue(std::cout, "Layout used", decoded.layoutUsed);
-            printMosaicDecodeLines(std::cout, decoded);
-            return 1;
+            const bool nothingFound = foundNothing(decoded.failureReason);
+            std::cout << "\n" << (nothingFound ? "No recoverable watermark found." : "Recovery could not be performed.")
+                      << "\n";
+            if (!nothingFound) {
+                printKeyValue(std::cout, "Detail", decoded.reason);
+            } else if (!options.key.has_value()) {
+                printNoteLine(std::cerr, "If the watermark was made with a key, supply it with --key-file, "
+                                         "--key-env or --key.");
+            } else {
+                printNoteLine(std::cerr, "If the watermark was made with a key, check that this is the same one. "
+                                         "The image may also have been altered, or carry no watermark.");
+            }
+            return kExitFailure;
         }
     } // namespace
 
-    int executeCommandIR(CommandIR &command, std::string_view argv0) {
-        switch (command.kind) {
+    namespace {
+        int dispatchCommand(CommandIR &command, std::string_view argv0) {
+            switch (command.kind) {
             case CommandKind::Version:
-                printVersion(std::cout);
-                return 0;
+                return runVersion(command.options.json);
             case CommandKind::Doctor:
-                printDoctor(std::cout);
-                return 0;
+                return runDoctor(command.options.json);
             case CommandKind::ConfigShow:
-                printConfig(std::cout);
-                return 0;
+                return runConfigShow(command.options.json);
             case CommandKind::Info:
                 return cmdInfo(command, argv0);
             case CommandKind::Embed:
@@ -687,17 +1030,36 @@ namespace roadscript::cli {
                 return runDecodeLike("extract", command, argv0);
             case CommandKind::Verify:
                 return runDecodeLike("verify", command, argv0);
+            }
+            return 1;
         }
-        return 1;
+    } // namespace
+
+    // Shared by direct commands and workflows, so failure handling and interrupt cleanup apply to both.
+    int executeCommandIR(CommandIR &command, std::string_view argv0) {
+        const bool jsonMode = command.options.json;
+        resetAllocationFailure();
+        const InterruptGuard interruptGuard(jsonMode);
+        try {
+            return dispatchCommand(command, argv0);
+        } catch (const std::exception &e) {
+            return reportException(jsonMode, e);
+        }
     }
 
     int runCli(int argc, char **argv) {
-        const std::string argv0 = (argc > 0 && argv[0] != nullptr) ? argv[0] : "rse";
+        // Help, usage lines and suggestions name the program `rse`, not the path it happened to be started from.
+        const std::string argv0 = "rse";
+        std::vector<char *> arguments = normalizeArguments(argc, argv);
+        argv = arguments.data();
         if (const auto colorMode = prescanColorMode(argc, argv)) {
             setCliColorMode(*colorMode);
         } else {
             setCliColorMode(ColorMode::Auto);
         }
+
+        installFailureHooks();
+        const bool jsonMode = hasFlag(argc, argv, 1, "--json");
 
         try {
             if (argc >= 2 && argv[1] != nullptr && std::string_view(argv[1]) == "run") {
@@ -713,22 +1075,16 @@ namespace roadscript::cli {
             if (!parsed.parseSucceeded) {
                 return parsed.exitCode;
             }
-            switch (parsed.command.kind) {
-                case CommandKind::Info:
-                case CommandKind::Embed:
-                case CommandKind::Extract:
-                case CommandKind::Verify:
-                    setCliColorMode(parsed.command.options.colorMode);
-                    break;
-                case CommandKind::Version:
-                case CommandKind::Doctor:
-                case CommandKind::ConfigShow:
-                    break;
-            }
+            setCliColorMode(parsed.command.options.colorMode);
             return executeCommandIR(parsed.command, argv0);
         } catch (const std::exception &e) {
-            printHumanError(std::cerr, e.what());
-            return 1;
+            // Last resort: reporting itself needs a little memory and may not be possible.
+            try {
+                return reportException(jsonMode, e);
+            } catch (...) {
+                std::fputs("Error: not enough memory to report the failure.\n", stderr);
+                return 1;
+            }
         }
     }
 } // namespace roadscript::cli

@@ -1,5 +1,8 @@
 #include "cli_print.hpp"
 
+#include "cli_text_safety.hpp"
+
+#include <cstdlib>
 #include <cstdio>
 #include <cmath>
 #include <iomanip>
@@ -7,6 +10,7 @@
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <vector>
 #if defined(_WIN32)
 #include <io.h>
 #else
@@ -41,6 +45,26 @@ namespace roadscript::cli {
 
         ColorMode gCliColorMode = ColorMode::Auto;
 
+        // Error messages are written in lower case (JSON carries them unchanged); on screen they start a sentence.
+        // Only an ordinary word is capitalised, never a flag, a field name or an identifier.
+        std::string sentenceCase(std::string text) {
+            std::size_t end = 0;
+            while (end < text.size() && text[end] >= 'a' && text[end] <= 'z') {
+                ++end;
+            }
+            if (end > 0 && (end == text.size() || std::string_view(" :,.").find(text[end]) != std::string_view::npos)) {
+                text[0] = static_cast<char>(text[0] - 'a' + 'A');
+            }
+            return text;
+        }
+
+        std::string_view trimmedLineEnds(std::string_view text) {
+            while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+                text.remove_suffix(1);
+            }
+            return text;
+        }
+
         int streamFileDescriptor(std::ostream &out) {
             if (&out == &std::cout) {
                 return
@@ -68,6 +92,12 @@ namespace roadscript::cli {
                 case ColorMode::Never:
                     return false;
                 case ColorMode::Auto: {
+                    const char *noColor = std::getenv("NO_COLOR");
+                    const char *terminal = std::getenv("TERM");
+                    if ((noColor != nullptr && *noColor != '\0') ||
+                        (terminal != nullptr && std::string_view(terminal) == "dumb")) {
+                        return false;
+                    }
                     const int fd = streamFileDescriptor(out);
                     if (fd < 0) {
                         return false;
@@ -122,9 +152,10 @@ namespace roadscript::cli {
         }
 
         bool isStatusKey(std::string_view key) {
-            return key == "Verification" || key == "Payload Recovery" || key == "Embedding" ||
+            return key == "Verification" || key == "Extraction" || key == "Embedding" || key == "Integrity" ||
                 key == "Supported" || key == "Fits" || key == "Status" || key == "CLI" ||
-                key == "Engine" || key == "OpenCV" || key == "Output exists" ||
+                key == "Output exists" || key == "PNG" || key == "JPEG" || key == "WebP" || key == "BMP" ||
+                key == "Embed and recover" ||
                 key == "Debug JSON exists" || key == "Debug SVG exists";
         }
 
@@ -151,7 +182,8 @@ namespace roadscript::cli {
                 value == "recovery_failure") {
                 return styleByRole(out, value, StyleRole::Failure);
             }
-            if (value == "expected_rejection" || value == "warning") {
+            if (value == "expected_rejection" || value == "warning" || value.starts_with("not suitable") ||
+                value.starts_with("incomplete")) {
                 return styleByRole(out, value, StyleRole::Warning);
             }
             if (value.starts_with("available (")) {
@@ -178,7 +210,7 @@ namespace roadscript::cli {
                 return styleStatusValue(out, value);
             }
             if (isProtocolKey(key)) {
-                if (value.find("mosaic") != std::string_view::npos) {
+                if (value.find("Mosaic") != std::string_view::npos) {
                     return styleByRole(out, value, StyleRole::ProtocolMosaic);
                 }
                 return styleByRole(out, value, StyleRole::ProtocolClassic);
@@ -210,11 +242,11 @@ namespace roadscript::cli {
     }
 
     void printExampleLine(std::ostream &out, std::string_view commandLine) {
-        out << "  " << styleByRole(out, commandLine, StyleRole::Command) << "\n";
+        out << "  " << styleByRole(out, displayText(commandLine), StyleRole::Command) << "\n";
     }
 
     void printKeyValue(std::ostream &out, std::string_view key, std::string_view value) {
-        out << styleLabel(out, key) << ": " << styleKeyValue(out, key, value) << "\n";
+        out << styleLabel(out, key) << ": " << styleKeyValue(out, key, displayText(value)) << "\n";
     }
 
     void printKeyValue(std::ostream &out, std::string_view key, int value) {
@@ -235,27 +267,24 @@ namespace roadscript::cli {
         printKeyValue(out, key, formatted.str());
     }
 
-    void printMultilineKeyValue(std::ostream &out, std::string_view key, std::string_view value) {
-        const std::string padding(kKeyWidth + 2, ' ');
-        const std::size_t newline = value.find('\n');
-        if (newline == std::string_view::npos) {
-            printKeyValue(out, key, value);
-            return;
+    void printMessageBlock(std::ostream &out, std::string_view message) {
+        for (const std::string &line : displayLines(message)) {
+            out << "  | " << line << "\n";
         }
+    }
 
-        printKeyValue(out, key, value.substr(0, newline));
-        std::size_t lineStart = newline + 1;
-        while (lineStart <= value.size()) {
-            const std::size_t nextNewline = value.find('\n', lineStart);
-            const std::string_view line = nextNewline == std::string_view::npos
-                ? value.substr(lineStart)
-                : value.substr(lineStart, nextNewline - lineStart);
-            out << padding << line << "\n";
-            if (nextNewline == std::string_view::npos) {
-                break;
-            }
-            lineStart = nextNewline + 1;
-        }
+    void printHelpRow(std::ostream &out, std::string_view name, std::string_view text, int width) {
+        std::ostringstream padded;
+        padded << std::left << std::setw(width) << name;
+        out << styleByRole(out, padded.str(), StyleRole::Label) << ": " << displayText(text) << "\n";
+    }
+
+    void printTextLine(std::ostream &out, std::string_view text) {
+        out << "  " << displayText(text) << "\n";
+    }
+
+    void printWarningLine(std::ostream &out, std::string_view warning) {
+        out << styleByRole(out, "Warning:", StyleRole::Warning) << " " << displayText(warning) << "\n";
     }
 
     void printStatusLine(std::ostream &out, std::string_view label, bool succeeded) {
@@ -263,7 +292,8 @@ namespace roadscript::cli {
     }
 
     void printHumanError(std::ostream &out, std::string_view reason) {
-        out << styleByRole(out, "Error:", StyleRole::Error) << " " << reason << "\n";
+        out << styleByRole(out, "Error:", StyleRole::Error) << " "
+            << sentenceCase(displayText(trimmedLineEnds(reason))) << "\n";
     }
 
     void printTryLine(std::ostream &out, std::string_view commandLine) {
@@ -273,21 +303,19 @@ namespace roadscript::cli {
 
     void printNoteLine(std::ostream &out, std::string_view note) {
         out << styleByRole(out, "Note:", StyleRole::Note) << " "
-            << styleByRole(out, note, StyleRole::Note) << "\n";
+            << styleByRole(out, displayText(note), StyleRole::Note) << "\n";
     }
 
     void printDiagnostic(std::ostream &out, const roadscript::cli::dsl::Diagnostic &diagnostic) {
-        out << diagnostic.span.file
+        out << displayText(diagnostic.span.file)
             << ":" << diagnostic.span.begin.line
             << ":" << diagnostic.span.begin.column
-            << ": " << diagnostic.message << "\n";
+            << ": " << displayText(diagnostic.message) << "\n";
     }
 
+    // For people. JSON keeps the Engine's lower-case names.
     std::string formatProtocolLabel(roadscript::watermark::Protocol protocol) {
-        if (roadscript::watermark::isMosaicProtocol(protocol)) {
-            return "mosaic (experimental)";
-        }
-        return std::string(roadscript::watermark::protocolName(protocol));
+        return roadscript::watermark::isMosaicProtocol(protocol) ? "Mosaic (experimental)" : "Classic";
     }
 
     std::string formatBoolYesNo(bool value) {
@@ -303,32 +331,7 @@ namespace roadscript::cli {
     }
 
     std::string jsonEscape(std::string_view input) {
-        std::string out;
-        out.reserve(input.size() + 8);
-
-        for (const unsigned char c : input) {
-            switch (c) {
-                case '\"': out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\b': out += "\\b"; break;
-                case '\f': out += "\\f"; break;
-                case '\n': out += "\\n"; break;
-                case '\r': out += "\\r"; break;
-                case '\t': out += "\\t"; break;
-                default:
-                    if (c < 0x20) {
-                        std::ostringstream hex;
-                        hex << "\\u" << std::hex << std::setw(4) << std::setfill('0')
-                            << static_cast<int>(c);
-                        out += hex.str();
-                    } else {
-                        out += static_cast<char>(c);
-                    }
-                    break;
-            }
-        }
-
-        return out;
+        return jsonEscapeText(input);
     }
 
     std::string xmlEscape(std::string_view input) {
@@ -461,49 +464,28 @@ namespace roadscript::cli {
         }
     }
 
-    void printJsonError(std::ostream &out, std::string_view reason) {
+    void printJsonError(std::ostream &out, std::string_view reason, std::string_view code) {
         out << "{\n"
-            << "  \"status\": \"FAIL\",\n"
-            << "  \"error\": " << jsonString(reason) << "\n"
+            << "  \"status\": \"FAIL\",\n";
+        if (!code.empty()) {
+            out << "  \"error_code\": " << jsonString(code) << ",\n";
+        }
+        out << "  \"error\": " << jsonString(reason) << "\n"
             << "}\n";
     }
 
-    void printVersion(std::ostream &out) {
-        printTitle(out, "Roadscript Engine");
-        printKeyValue(out, "Version", RS_CLI_VERSION);
-        printKeyValue(out, "CLI", "rse");
-        printKeyValue(out, "Protocol default", "classic");
-    }
-
-    void printDoctor(std::ostream &out) {
-        printTitle(out, "Roadscript Doctor");
-        printKeyValue(out, "CLI", "available");
-        printKeyValue(out, "Engine", "ready");
-        printKeyValue(out, "OpenCV", std::string("available (") + CV_VERSION + ")");
-        printKeyValue(out, "Protocol default", "classic");
-    }
-
     void printConfig(std::ostream &out) {
-        printTitle(out, "Roadscript Configuration");
-        printSectionHeader(out, "Profile");
-        printKeyValue(out, "Profile Name", "default");
-        printKeyValue(out, "Message template", "not configured");
+        printTitle(out, "Cyphra Configuration");
         out << "\n";
-
-        printSectionHeader(out, "Defaults");
-        printKeyValue(out, "Protocol", "classic");
-        printKeyValue(out, "Step", 30.0, 2);
+        printSectionHeader(out, "DEFAULTS");
+        printKeyValue(out, "Protocol", "Classic");
+        printKeyValue(out, "Step", 30);
         printKeyValue(out, "Layout", "center-ring");
         printKeyValue(out, "Color", "auto");
         out << "\n";
 
-        printSectionHeader(out, "Storage");
-        printKeyValue(out, "Config source", "built-in defaults");
-        printKeyValue(out, "Config file", "not configured");
-        printKeyValue(out, "Status", "ready");
-        out << "\n";
-
-        printNoteLine(out, "Future planned behavior: config set color auto|always|never.");
-        printNoteLine(out, "When implemented, command-line --color will override the configured default.");
+        printSectionHeader(out, "CONFIGURATION SOURCE");
+        printKeyValue(out, "Source", "built-in defaults");
+        printKeyValue(out, "Config file", "none");
     }
 } // namespace roadscript::cli

@@ -232,7 +232,7 @@ int main(int argc, char **argv) {
             );
             const CommandResult result = runScript(scriptPath);
             if (int rc = require(result.exitCode == 0, "if not exists workflow exited nonzero", result)) return rc;
-            if (int rc = require(result.stdoutText.find("Roadscript Doctor") != std::string::npos, "if not exists branch did not run doctor", result)) return rc;
+            if (int rc = require(result.stdoutText.find("Cyphra Doctor") != std::string::npos, "if not exists branch did not run doctor", result)) return rc;
         }
 
         {
@@ -289,7 +289,7 @@ int main(int argc, char **argv) {
             if (int rc = require(result.exitCode != 0, "failed workflow unexpectedly succeeded", result)) return rc;
             if (int rc = require(result.stderrText.find("stop-on-failure.rsx:1:1") != std::string::npos, "failed workflow missing source span", result)) return rc;
             if (int rc = require(result.stderrText.find("step 1 (embed) failed") != std::string::npos, "failed workflow missing step failure diagnostic", result)) return rc;
-            if (int rc = require(result.stdoutText.find("Roadscript Doctor") == std::string::npos, "workflow did not stop after failure", result)) return rc;
+            if (int rc = require(result.stdoutText.find("Cyphra Doctor") == std::string::npos, "workflow did not stop after failure", result)) return rc;
         }
 
         {

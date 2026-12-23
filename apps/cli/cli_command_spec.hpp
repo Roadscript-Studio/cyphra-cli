@@ -25,6 +25,7 @@ namespace roadscript::cli {
         MaxWidth,
         MaxHeight,
         MaxMessageBytes,
+        Overwrite,
     };
 
     enum class CommandFieldType {

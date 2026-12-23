@@ -1,10 +1,13 @@
 #include "cli_dsl_runtime.hpp"
 
+#include "cli_file_safety.hpp"
+
 #include "cli_commands.hpp"
 #include "cli_dsl_lowering.hpp"
 #include "cli_dsl_parser.hpp"
 #include "cli_dsl_semantic.hpp"
 #include "cli_print.hpp"
+#include "cli_report.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -42,6 +45,20 @@ namespace roadscript::cli {
             fs::path scriptPath;
             std::size_t nextStepNumber = 1;
             RuntimeStats stats;
+            // Files this run depends on and never writes over: the script, embed inputs, loop matches, key files.
+            std::vector<std::string> protectedPaths;
+            // Files this run has written, and the step that wrote each.
+            struct WrittenOutput {
+                const dsl::DslWorkflowStep *step;
+                std::string path;
+            };
+            std::vector<WrittenOutput> writtenOutputs{};
+
+            bool wrote(const std::string &path) const {
+                return std::any_of(writtenOutputs.begin(), writtenOutputs.end(), [&](const WrittenOutput &written) {
+                    return pathsReferToSameFile(path, written.path);
+                });
+            }
         };
 
         using RuntimeBindings = std::map<std::string, std::string>;
@@ -292,30 +309,33 @@ namespace roadscript::cli {
         void printWorkflowCommandPreview(const CommandIR &command) {
             printKeyValue(std::cout, "Command", std::string(commandKindName(command.kind)));
             if (!command.options.inputPath.empty()) {
-                printKeyValue(std::cout, "Input", command.options.inputPath);
+                printKeyValue(std::cout, "Input", displayPath(command.options.inputPath));
             }
             if (!command.options.outputPath.empty()) {
-                printKeyValue(std::cout, "Output", command.options.outputPath);
+                printKeyValue(std::cout, "Output", displayPath(command.options.outputPath));
                 printKeyValue(std::cout, "Output exists", formatBoolYesNo(fs::exists(command.options.outputPath)));
+            }
+            if (command.options.overwrite || command.options.overwriteExisting) {
+                printKeyValue(std::cout, "Overwrite", "yes");
             }
             if (command.options.hasMessage) {
                 printKeyValue(std::cout, "Message bytes", command.options.message.size());
             }
             printKeyValue(std::cout, "Protocol", formatProtocolLabel(command.options.protocol));
-            printKeyValue(std::cout, "Step", command.options.step, 2);
+            printKeyValue(std::cout, "Step", formatNumber(command.options.step));
             printKeyValue(std::cout, "Layout", layoutToString(command.options.layout));
             if (!command.options.debugJsonPath.empty()) {
-                printKeyValue(std::cout, "Debug JSON", command.options.debugJsonPath);
+                printKeyValue(std::cout, "Debug JSON", displayPath(command.options.debugJsonPath));
                 printKeyValue(std::cout, "Debug JSON exists", formatBoolYesNo(fs::exists(command.options.debugJsonPath)));
             }
             if (!command.options.debugSvgPath.empty()) {
-                printKeyValue(std::cout, "Debug SVG", command.options.debugSvgPath);
+                printKeyValue(std::cout, "Debug SVG", displayPath(command.options.debugSvgPath));
                 printKeyValue(std::cout, "Debug SVG exists", formatBoolYesNo(fs::exists(command.options.debugSvgPath)));
             }
             printKeyValue(
                 std::cout,
                 "Key mode",
-                command.options.key.has_value() || !command.options.keyFilePath.empty() || !command.options.keyEnvName.empty()
+                command.options.key.has_value() || command.options.keyFileGiven || command.options.keyEnvGiven
                     ? "provided"
                     : "none"
             );
@@ -407,6 +427,13 @@ namespace roadscript::cli {
 
                     const std::size_t stepNumber = context.nextStepNumber++;
                     recordCommandArtifacts(command, context.stats);
+                    command.options.protectedPaths = context.protectedPaths;
+                    for (const auto &written : context.writtenOutputs) {
+                        (written.step == &step ? command.options.repeatedOutputs : command.options.earlierOutputs)
+                            .push_back(written.path);
+                    }
+                    command.options.overwriteExisting = context.options.overwrite;
+                    command.options.inWorkflow = true;
                     if (context.options.dryRun) {
                         printSectionHeader(std::cout, "Workflow Step " + std::to_string(stepNumber));
                         printKeyValue(std::cout, "Source", spanPrefix(step.span));
@@ -432,6 +459,20 @@ namespace roadscript::cli {
                                 std::to_string(exitCode)}
                         );
                         return exitCode;
+                    }
+                    // Later steps may read these, but not write over an input. An input that an earlier step
+                    // produced is not a source: replacing it needs only `overwrite: true`.
+                    if (command.kind == CommandKind::Embed && !context.wrote(command.options.inputPath)) {
+                        context.protectedPaths.push_back(command.options.inputPath);
+                    }
+                    for (const std::string *written : {&command.options.outputPath, &command.options.debugJsonPath,
+                                                       &command.options.debugSvgPath}) {
+                        if (!written->empty()) {
+                            context.writtenOutputs.push_back({&step, *written});
+                        }
+                    }
+                    if (!command.options.keyFilePath.empty()) {
+                        context.protectedPaths.push_back(command.options.keyFilePath);
                     }
                     context.stats.commandStepsExecuted++;
                     continue;
@@ -493,6 +534,12 @@ namespace roadscript::cli {
                         }
                         printKeyValue(std::cout, "Loop status", "0 matches; loop skipped");
                         continue;
+                    }
+
+                    for (const auto &match : matches) {
+                        if (!context.wrote(match)) {
+                            context.protectedPaths.push_back(match);
+                        }
                     }
 
                     for (const auto &match : matches) {
@@ -597,7 +644,8 @@ namespace roadscript::cli {
                 {},
                 {},
                 {}
-            }
+            },
+            {options.scriptPath}
         };
 
         printSectionHeader(std::cout, "Workflow");

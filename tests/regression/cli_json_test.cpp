@@ -209,7 +209,7 @@ int main(int argc, char **argv) {
         if (int rc = require(containsField(mosaicInfoResult.stdoutText, "data_cells"), "mosaic info missing data_cells field", mosaicInfoResult)) return rc;
 
         CommandResult mosaicEmbedTooSmall = runWithArgs(
-            "embed --in " + shellQuote(inputPath) +
+            "embed --overwrite --in " + shellQuote(inputPath) +
             " --out " + shellQuote(outputPath) +
             " --msg-block hello --json --protocol mosaic"
         );
@@ -232,7 +232,7 @@ int main(int argc, char **argv) {
         if (int rc = require(mosaicAliasInfoResult.stdoutText.find("\"protocol\": \"mosaic\"") != std::string::npos, "mosaic-v2 alias did not normalize to mosaic", mosaicAliasInfoResult)) return rc;
 
         CommandResult maxMessageFailure = runWithArgs(
-            "embed --in " + shellQuote(inputPath) +
+            "embed --overwrite --in " + shellQuote(inputPath) +
             " --out " + shellQuote(outputPath) +
             " --msg-block hello --max-message-bytes 3 --json"
         );

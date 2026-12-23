@@ -109,7 +109,9 @@ int main(int argc, char **argv) {
         if (helpOutput.find("USAGE") == std::string::npos ||
             helpOutput.find("REQUIRED OPTIONS") == std::string::npos ||
             helpOutput.find("EXAMPLES") == std::string::npos ||
-            helpOutput.find("JSON OUTPUT") == std::string::npos) {
+            helpOutput.find("KEY OPTIONS") == std::string::npos ||
+            helpOutput.find("RESOURCE LIMITS") == std::string::npos ||
+            helpOutput.find("--json") == std::string::npos) {
             std::cerr << "[FAIL] embed --help missing grouped help sections\n";
             std::cerr << helpOutput;
             return 1;
@@ -145,9 +147,9 @@ int main(int argc, char **argv) {
             std::cerr << configShowOutput;
             return 1;
         }
-        if (configShowOutput.find("Roadscript Configuration") == std::string::npos ||
-            configShowOutput.find("Profile") == std::string::npos ||
-            configShowOutput.find("Defaults") == std::string::npos ||
+        if (configShowOutput.find("Cyphra Configuration") == std::string::npos ||
+            configShowOutput.find("CONFIGURATION SOURCE") == std::string::npos ||
+            configShowOutput.find("DEFAULTS") == std::string::npos ||
             configShowOutput.find("Color") == std::string::npos) {
             std::cerr << "[FAIL] config show missing settings-page sections\n";
             std::cerr << configShowOutput;
@@ -201,8 +203,14 @@ int main(int argc, char **argv) {
             std::cerr << verifyOutput;
             return 1;
         }
-        if (verifyOutput.find("Recovered payload") == std::string::npos) {
-            std::cerr << "[FAIL] verify output did not contain recovered payload label\n";
+        if (extractOutput.find("RECOVERED MESSAGE\n  | hello\n") == std::string::npos) {
+            std::cerr << "[FAIL] extract output did not present the message in its own section\n";
+            std::cerr << extractOutput;
+            return 1;
+        }
+        if (verifyOutput.find("A recoverable watermark is present.") == std::string::npos ||
+            verifyOutput.find("hello") != std::string::npos) {
+            std::cerr << "[FAIL] verify output should report the watermark without showing the message\n";
             std::cerr << verifyOutput;
             return 1;
         }

@@ -4,6 +4,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace roadscript::cli {
     enum class ColorMode {
@@ -27,6 +28,14 @@ namespace roadscript::cli {
         std::optional<std::string> key;
         std::string keyFilePath;
         std::string keyEnvName;
+        // Set when a key source was named, even with an empty value: that is an error, never "no key".
+        bool keyFileGiven = false;
+        bool keyEnvGiven = false;
+        // Set by a workflow. Nothing may replace a protected path (an input, key file or the script) or a file this
+        // same step already wrote; a file another step wrote needs `overwrite: true` on the step replacing it.
+        std::vector<std::string> protectedPaths;
+        std::vector<std::string> repeatedOutputs;
+        std::vector<std::string> earlierOutputs;
         std::optional<long long> maxPixels;
         std::optional<long long> maxWidth;
         std::optional<long long> maxHeight;
@@ -38,5 +47,8 @@ namespace roadscript::cli {
         bool enableStepSearch = false;
         bool hasMessage = false;
         bool json = false;
+        bool overwrite = false;         // --overwrite, or `overwrite: true` on a workflow step
+        bool overwriteExisting = false; // `run --overwrite`: files that existed before the workflow started
+        bool inWorkflow = false;
     };
 } // namespace roadscript::cli

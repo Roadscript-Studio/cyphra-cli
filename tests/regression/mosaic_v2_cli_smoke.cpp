@@ -168,7 +168,7 @@ int main(int argc, char **argv) {
         if (int rc = require(containsField(embedJson.stdoutText, "valid_parity_fragments"), "mosaic embed missing valid_parity_fragments", embedJson)) return rc;
 
         CommandResult embedAliasJson = runWithArgs(
-            "embed --in " + shellQuote(inputPath) +
+            "embed --overwrite --in " + shellQuote(inputPath) +
             " --out " + shellQuote(outputPath) +
             " --msg-block \"" + message + "\" --protocol mosaic-v2 --json"
         );

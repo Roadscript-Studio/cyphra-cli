@@ -8,6 +8,7 @@
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace roadscript::cli {
     struct ParseCommandIRResult {
@@ -19,6 +20,7 @@ namespace roadscript::cli {
     struct RunCommandOptions {
         std::string scriptPath;
         bool dryRun = false;
+        bool overwrite = false;
         ColorMode colorMode = ColorMode::Auto;
     };
 
@@ -33,24 +35,13 @@ namespace roadscript::cli {
     std::string protocolToString(roadscript::watermark::Protocol protocol);
     std::string layoutToString(LayoutMode layout);
     bool usesKeyedShuffle(LayoutMode layout);
-    bool hasJsonFlag(int argc, char **argv, int startIndex);
+    // True when `flag` appears as a flag from `startIndex` on, not as the value of another flag.
+    bool hasFlag(int argc, char **argv, int startIndex, std::string_view flag);
+    // `--color` and `--json` may be written before the command; this returns the arguments with them after it.
+    std::vector<char *> normalizeArguments(int argc, char **argv);
     void printCommandUsage(std::ostream &out, CommandKind kind, std::string_view argv0);
     void printGeneralUsage(std::ostream &out, std::string_view argv0);
 
     ParseCommandIRResult parseCommandLineToIR(int argc, char **argv, std::string_view argv0);
     ParseRunCommandResult parseRunCommandArgs(int argc, char **argv, std::string_view argv0);
-
-    int parseCommonOptions(
-        int argc,
-        char **argv,
-        int startIndex,
-        CommonOptions &options,
-        bool allowOutput,
-        bool allowMessage,
-        bool allowAutoLayout,
-        bool allowStepSearch,
-        bool allowDebugJson,
-        bool allowDebugSvg,
-        std::string_view argv0
-    );
 } // namespace roadscript::cli

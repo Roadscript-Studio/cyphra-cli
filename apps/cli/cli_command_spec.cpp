@@ -36,6 +36,7 @@ namespace roadscript::cli {
             CommandField::MaxWidth,
             CommandField::MaxHeight,
             CommandField::MaxMessageBytes,
+            CommandField::Overwrite,
         });
         constexpr std::array kDecodeFields = std::to_array<CommandField>({
             CommandField::In,
@@ -52,6 +53,7 @@ namespace roadscript::cli {
             CommandField::MaxPixels,
             CommandField::MaxWidth,
             CommandField::MaxHeight,
+            CommandField::Overwrite,
         });
         constexpr std::array kInfoRequired = std::to_array<CommandField>({
             CommandField::In,
@@ -65,7 +67,7 @@ namespace roadscript::cli {
             CommandField::In,
         });
 
-        constexpr std::array<CommandFieldSpec, 17> kFieldSpecs{{
+        constexpr std::array<CommandFieldSpec, 18> kFieldSpecs{{
             {CommandField::In, "in", CommandFieldType::StringLike},
             {CommandField::Out, "out", CommandFieldType::StringLike},
             {CommandField::MsgBlock, "msg_block", CommandFieldType::StringLike},
@@ -83,6 +85,7 @@ namespace roadscript::cli {
             {CommandField::MaxWidth, "max_width", CommandFieldType::PositiveInteger},
             {CommandField::MaxHeight, "max_height", CommandFieldType::PositiveInteger},
             {CommandField::MaxMessageBytes, "max_message_bytes", CommandFieldType::PositiveInteger},
+            {CommandField::Overwrite, "overwrite", CommandFieldType::Boolean},
         }};
 
         constexpr std::array<CommandSpec, 7> kCommandSpecs{{
@@ -211,6 +214,9 @@ namespace roadscript::cli {
     }
 
     std::optional<CommandField> parseDslFieldName(std::string_view name) {
+        if (name == "message") { // the same field as `msg_block`, spelled like the --message flag
+            return CommandField::MsgBlock;
+        }
         for (const auto &spec : kFieldSpecs) {
             if (spec.dslName == name) {
                 return spec.field;

@@ -1,5 +1,7 @@
 #include "cli_debug_artifacts.hpp"
 
+#include "cli_file_safety.hpp"
+
 #include "cli_parse.hpp"
 #include "cli_print.hpp"
 
@@ -12,6 +14,7 @@
 #include <fstream>
 #include <ostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 namespace roadscript::cli {
@@ -497,16 +500,50 @@ namespace roadscript::cli {
         const std::string &path,
         const std::string &payload,
         std::string_view label,
-        std::string &error
+        std::string &error,
+        bool replaceExisting,
+        bool &destinationExisted
     ) {
-        std::ofstream file(path, std::ios::binary);
-        if (!file) {
-            error = "failed to open " + std::string(label) + " path: " + path;
+        namespace fs = std::filesystem;
+        destinationExisted = false;
+        std::error_code ec;
+        const fs::file_status status = fs::status(path, ec);
+        // A device or pipe (such as /dev/stdout) cannot be replaced atomically; write to it directly.
+        if (fs::exists(status) && !fs::is_regular_file(status) && !fs::is_directory(status)) {
+            std::ofstream stream(path, std::ios::binary);
+            stream << payload;
+            stream.flush();
+            if (!stream.good()) {
+                error = "failed to write " + std::string(label) + " path: " + path;
+                return false;
+            }
+            return true;
+        }
+
+        const std::string destination = resolveDestinationPath(path);
+        if (const auto problem = destinationProblem(destination)) {
+            error = "failed to open " + std::string(label) + " path: " + path + " (" + *problem + ")";
             return false;
         }
-        file << payload;
-        if (!file.good()) {
-            error = "failed to write " + std::string(label) + " path: " + path;
+        try {
+            AtomicFile file(destination, fs::path(path).extension().string());
+            std::string detail;
+            PublishResult published = PublishResult::Failed;
+            if (file.write(payload.data(), payload.size(), detail)) {
+                published = file.publish(replaceExisting, detail);
+            }
+            if (published == PublishResult::DestinationExists) {
+                destinationExisted = true;
+                error = std::string(label) + " path " + path +
+                    " was created while the image was being processed, so it was not replaced.";
+                return false;
+            }
+            if (published != PublishResult::Published) {
+                error = "failed to write " + std::string(label) + " path: " + path + " (" + detail + ")";
+                return false;
+            }
+        } catch (const std::runtime_error &e) {
+            error = "failed to write " + std::string(label) + " path: " + path + " (" + e.what() + ")";
             return false;
         }
         return true;

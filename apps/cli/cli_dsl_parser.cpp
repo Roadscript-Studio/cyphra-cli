@@ -16,11 +16,12 @@ namespace roadscript::cli::dsl {
                 ParseResult result;
                 result.program.file = file;
                 while (!isAtEnd()) {
+                    const std::size_t before = current;
                     auto statement = parseStatement();
                     if (statement) {
                         result.program.statements.push_back(std::move(statement));
                     } else if (!diagnostics.empty()) {
-                        synchronize();
+                        recover(before);
                     }
                 }
                 result.diagnostics = std::move(diagnostics);
@@ -110,6 +111,14 @@ namespace roadscript::cli::dsl {
                             ++current;
                             break;
                     }
+                }
+            }
+
+            // Error recovery must always move forward, or a stray token repeats the same diagnostic without end.
+            void recover(std::size_t before) {
+                synchronize();
+                if (current == before && !isAtEnd()) {
+                    ++current;
                 }
             }
 
@@ -265,11 +274,12 @@ namespace roadscript::cli::dsl {
                     return false;
                 }
                 while (!check(TokenKind::RBrace) && !isAtEnd()) {
+                    const std::size_t before = current;
                     auto statement = parseStatement();
                     if (statement) {
                         out.push_back(std::move(statement));
                     } else if (!diagnostics.empty()) {
-                        synchronize();
+                        recover(before);
                     }
                 }
                 return consume(TokenKind::RBrace, "expected '}' to close block") != nullptr;

@@ -466,6 +466,7 @@ def evaluate_corpus_case(
     embed_command = [
         str(rse_path),
         "embed",
+        "--overwrite",
         "--protocol",
         protocol,
         "--in",
@@ -530,6 +531,7 @@ def evaluate_corpus_case(
     verify_command = [
         str(rse_path),
         "verify",
+        "--overwrite",
         "--protocol",
         protocol,
         "--in",
