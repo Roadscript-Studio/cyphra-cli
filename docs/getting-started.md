@@ -1,4 +1,8 @@
-# Getting Started
+# Getting Started (building from source)
+
+> **Looking for a compiled download?** The first public binary release is in preparation; see the [quick start](quickstart.md). This page is only for building from source.
+> Building from source needs an installed `RoadscriptEngine` package. The Roadscript Engine is proprietary and is not distributed
+> with this repository; direct integration requires permission from Roadscript (see [`USAGE_POLICY.md`](../USAGE_POLICY.md)).
 
 Cyphra CLI is the standalone application repository for:
 
@@ -11,7 +15,7 @@ It depends on an installed `RoadscriptEngine` package.
 
 ## Prerequisite
 
-If you have access to the private Roadscript Engine repository, install it
+If you have been given access to the Roadscript Engine under separate written permission, install it
 first and note the resulting CMake package directory.
 
 Example:
@@ -49,7 +53,7 @@ first run.
   --protocol classic \
   --in tests/fixtures/input/input.jpg \
   --out ./rse_classic.png \
-  --msg-block "hello roadscript"
+  --message "hello roadscript"
 
 ./build/rse verify \
   --protocol classic \

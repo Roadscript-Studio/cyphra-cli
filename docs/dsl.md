@@ -41,6 +41,21 @@ Run a workflow:
 Use `--dry-run` before a real run when a workflow writes files or expands
 `glob(...)` loops.
 
+`msg_block` may also be written `message`, like the `--message` flag.
+
+## Replacing files
+
+A step does not replace a file that already exists. Allow it for one step with
+`overwrite: true` (on `embed`, `extract` or `verify`), or for the whole run with
+`rse run <file> --overwrite`.
+
+- A file written by an earlier step of the same run is replaced only when the
+  later step says `overwrite: true`; `--overwrite` alone is not enough.
+- A step inside a loop can never write the same path twice.
+- The script, input images and key files are never replaced.
+
+An empty `key`, `key_file` or `key_env` is an error.
+
 Current runtime behavior:
 
 - reports runtime failures with source location and step number

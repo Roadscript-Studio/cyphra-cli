@@ -2,10 +2,9 @@
 
 `rse` is the standalone command-line interface for Cyphra CLI.
 
-This repository builds `rse` against an installed `RoadscriptEngine` package.
-In practice that package is expected to come from a separate Engine install.
-If you have not installed the engine package yet, start with
-[Getting Started](getting-started.md).
+The first public binary release is in preparation; the [quick start](quickstart.md) describes that download. The source repository builds `rse`
+against an installed `RoadscriptEngine` package that is supplied separately (see [Getting Started](getting-started.md)).
+Commands marked experimental below (`--protocol mosaic`, `--debug-json`, `--debug-svg`) may change.
 
 Core commands:
 
@@ -17,6 +16,18 @@ Core commands:
 - `extract`
 - `verify`
 - `run`
+- `help`
+
+`rse help <command>` (or `rse <command> --help`) lists a command's options.
+
+## Files, keys and exit status
+
+- Nothing is replaced without `--overwrite`, and an input or key file is never replaced.
+- `--message` sets the text to embed; `--msg-block` is accepted as an earlier spelling of it.
+- An empty key, key-file path or variable name is an error. Leave the key out for a watermark without one.
+- `verify` reports whether a watermark can be recovered and does not print the message; `extract` prints it, and `--json` includes it for both.
+- Exit status: `0` success, `1` the command did not succeed, `2` the command line or key was wrong.
+- Mosaic capacity reported by `info` is an upper bound; `info --message` answers whether a particular message fits.
 
 ## Common Usage
 
@@ -27,7 +38,7 @@ Classic embed and verify:
   --protocol classic \
   --in tests/fixtures/input/input.jpg \
   --out ./rse_classic.png \
-  --msg-block "hello roadscript"
+  --message "hello roadscript"
 
 ./build/rse verify \
   --protocol classic \
@@ -46,6 +57,12 @@ Protocol planning with `info`:
 
 Most operational commands support `--json` for machine-readable output.
 
+A failed command prints one JSON object with `"status": "FAIL"`, an `error` message and an `error_code`. A message
+that is too long for the image is classified as `insufficient_capacity`, for both protocols, not as the general
+`processing_error`. Earlier source versions sent no `error_code`, so scripts written for them should now match on the
+code rather than on the text of `error`. The [quick start](quickstart.md#behaviour-you-can-rely-on) lists all the codes.
+`info --message` is not a failure when the message does not fit: it succeeds and reports `"fits": false`.
+
 ```bash
 ./build/rse verify \
   --protocol classic \
@@ -61,6 +78,8 @@ The CLI also exposes the Roadscript workflow runtime:
 ./build/rse run examples/classic_roundtrip.rsx --dry-run
 ./build/rse run examples/mosaic_debug.rsx --dry-run
 ```
+
+A real run does not replace existing files unless the step says `overwrite: true` or the run is given `--overwrite`.
 
 See [DSL Reference](dsl.md) for workflow syntax and limitations.
 
