@@ -412,7 +412,7 @@ namespace roadscript::cli {
                 const bool available = plan.reason != "Mosaic is not included in this build";
                 // The plan's byte count is an upper bound: smaller images hold less, and the Engine does not say how
                 // much. Whether a given message fits is answered by embedding it, in memory only.
-                bool fits = plan.supported &&
+                bool fits = !incomplete && plan.supported &&
                     static_cast<unsigned long long>(messageBytes) <=
                         static_cast<unsigned long long>(plan.effectivePayloadBytes);
                 if (options.hasMessage && available && fits) {
@@ -474,6 +474,7 @@ namespace roadscript::cli {
                     }
                     if (incomplete) {
                         jsonFieldBool(std::cout, first, "input_incomplete", true);
+                        jsonFieldBool(std::cout, first, "embeddable", false);
                     }
                     std::cout << "\n}\n";
                     return 0;
@@ -511,7 +512,8 @@ namespace roadscript::cli {
             const ClassicCapacity capacity =
                 classicCapacity(image.cols, image.rows, usesKeyedShuffle(options.layout));
             const std::size_t encodedBytes = messageBytes + static_cast<std::size_t>(capacity.overheadBytes);
-            const bool fits = messageBytes <= static_cast<std::size_t>(capacity.maxMessageBytes);
+            // The capacity figures follow from the dimensions alone; `fits` answers whether `embed` would take this file.
+            const bool fits = !incomplete && messageBytes <= static_cast<std::size_t>(capacity.maxMessageBytes);
 
             if (options.json) {
                 bool first = true;
@@ -540,6 +542,7 @@ namespace roadscript::cli {
                 }
                 if (incomplete) {
                     jsonFieldBool(std::cout, first, "input_incomplete", true);
+                    jsonFieldBool(std::cout, first, "embeddable", false);
                 }
                 std::cout << "\n}\n";
                 return 0;
@@ -882,6 +885,13 @@ namespace roadscript::cli {
                     options.json,
                     "Recovery did not finish, so this does not show whether the image has a watermark."
                 );
+            }
+
+            // The Engine reports these two for Mosaic only. A recovered Classic message has a known packet, the message plus a
+            // fixed header and checksum, so they are given as `embed` gives them. After a failed recovery they stay 0.
+            if (decoded.ok && !roadscript::watermark::isMosaicProtocol(options.protocol)) {
+                decoded.effectivePayloadBits = static_cast<int>(decoded.message.size() * 8);
+                decoded.overheadBits = roadscript::watermark::planClassicMessage(std::string(), false).requiredBytes * 8;
             }
 
             const auto writeDiagnostic = [&](const std::string &path, const std::string &payload,

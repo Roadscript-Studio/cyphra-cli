@@ -3,8 +3,10 @@
 
 usage: cli_fault_injection_test.py <repo-root> <rse-binary>
 """
+import importlib.util
 import json
 import os
+import random
 import shutil
 import signal
 import struct
@@ -183,8 +185,25 @@ def main():
         check(r.returncode == 1 and not debug.exists(), "no debug file from an aborted search")
 
         # Fail each large allocation in turn: every outcome is either a fully checked success or "out of memory".
+        # A picture that only the step search can read, and only in one of the turned orientations; and one with no
+        # watermark at all, where the search runs through every step and orientation.
+        spec = importlib.util.spec_from_file_location("interface", root / "tests/regression/cli_interface_test.py")
+        interface = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(interface)
+        noise = random.Random(9)
+        levels = [[noise.randrange(30, 222) for _ in range(160)] for _ in range(160)]
+        interface.write_rows(work / "square.png", 640,
+                             [[bytes((levels[y // 4][x // 4],) * 3) for x in range(640)] for y in range(640)])
+        subprocess.run([binary, "embed", "--in", "square.png", "--out", "stepped.png", "--message", "turned",
+                        "--step", "33.9"], cwd=work, check=True, capture_output=True)
+        side, rows = interface.read_png_rows(work / "stepped.png")
+        turned = dict(interface.orientations(rows))["mirrored, 90 degrees"]
+        interface.write_rows(work / "turned.png", side, turned)
+
         sweeps = {
             "embed": replacing,
+            "step search hit": ["extract", "--in", str(work / "turned.png"), "--step-search"],
+            "step search miss": ["extract", "--in", str(work / "square.png"), "--step-search"],
             "extract": ["extract", "--in", str(marked)],
             "keyed miss": ["extract", "--in", str(source), "--key", "k"],
         }
@@ -194,7 +213,7 @@ def main():
             clean = run(arguments + ["--json"], "count", report)
             total = int(report.read_text())
             baseline = json.loads(clean.stdout)["status"]
-            step = max(1, total // 120)
+            step = 1 if name.startswith("step search") else max(1, total // 120)
             tried, tolerated = 0, 0
             for n in range(1, total + 1, step):
                 out.write_bytes(previous)
@@ -216,6 +235,10 @@ def main():
                     ok = ok and result.get("verified") is True and run(["extract", "--in", str(out)]).returncode == 0
                 elif name == "extract":
                     ok = ok and result.get("decoded_message") == "hello"
+                elif name == "step search hit":
+                    ok = ok and result.get("decoded_message") == "turned"
+                elif name == "step search miss":
+                    ok = False  # "no watermark" after a lost allocation would be a claim about a search that was cut short
                 check(ok, f"{name}, allocation {n}: misreported", r.stdout.decode(errors="replace"))
             check(not leftovers(), f"{name}: sweep leaves no temporary files")
             print(f"{name}: {total} large allocations, {tried} failed one at a time, {tolerated} absorbed")

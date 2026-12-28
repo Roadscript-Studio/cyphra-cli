@@ -63,6 +63,12 @@ that is too long for the image is classified as `insufficient_capacity`, for bot
 code rather than on the text of `error`. The [quick start](quickstart.md#behaviour-you-can-rely-on) lists all the codes.
 `info --message` is not a failure when the message does not fit: it succeeds and reports `"fits": false`.
 
+For an incomplete JPEG, `info --json` still gives the capacity that the image's dimensions would allow, together with
+`"input_incomplete": true` and `"embeddable": false`, and `fits` is `false`: `embed` refuses such a file.
+
+After a successful Classic `extract` or `verify`, `overhead_bits` and `effective_payload_bits` describe the recovered
+packet, as `embed` reports them. They are `0` when nothing was recovered.
+
 ```bash
 ./build/rse verify \
   --protocol classic \

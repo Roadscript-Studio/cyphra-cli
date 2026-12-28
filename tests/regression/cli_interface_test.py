@@ -8,6 +8,7 @@ Runs the binary as a user would, on synthetic images written by this script, in 
 import json
 import os
 import pty
+import random
 import re
 import shutil
 import struct
@@ -45,6 +46,65 @@ def write_png(path, width, height, seed=0):
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(rows), 1))
                      + chunk(b"IEND", b""))
+
+
+def read_png_rows(path):
+    """(width, rows of pixels) of an 8-bit RGB or RGBA PNG, using only the standard library."""
+    data, at, idat = path.read_bytes(), 8, b""
+    width = height = channels = 0
+    while at < len(data):
+        size = struct.unpack(">I", data[at:at + 4])[0]
+        kind, body = data[at + 4:at + 8], data[at + 8:at + 8 + size]
+        if kind == b"IHDR":
+            width, height = struct.unpack(">II", body[:8])
+            assert body[8] == 8 and body[9] in (2, 6) and body[12] == 0, "expected 8-bit RGB(A), not interlaced"
+            channels = 3 if body[9] == 2 else 4
+        elif kind == b"IDAT":
+            idat += body
+        at += size + 12
+    raw, stride = zlib.decompress(idat), width * channels
+    rows, previous = [], bytearray(stride)
+    for y in range(height):
+        method, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - channels] if i >= channels else 0
+            b = previous[i]
+            c = previous[i - channels] if i >= channels else 0
+            if method == 1:
+                line[i] = (line[i] + a) & 255
+            elif method == 2:
+                line[i] = (line[i] + b) & 255
+            elif method == 3:
+                line[i] = (line[i] + (a + b) // 2) & 255
+            elif method == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append([bytes(line[i:i + channels]) for i in range(0, stride, channels)])
+        previous = line
+    return width, rows
+
+
+def orientations(rows):
+    """The eight ways of turning a square picture."""
+    def turn(picture):
+        return [list(row) for row in zip(*picture[::-1])]
+
+    for mirrored in (False, True):
+        picture = [row[::-1] for row in rows] if mirrored else rows
+        for quarter in range(4):
+            yield f"{'mirrored, ' if mirrored else ''}{quarter * 90} degrees", picture
+            picture = turn(picture)
+
+
+def write_rows(path, side, rows):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    raw = b"".join(b"\0" + b"".join(row) for row in rows)
+    kind = 2 if len(rows[0][0]) == 3 else 6
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, kind, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
 
 
 def main():
@@ -613,7 +673,61 @@ def main():
               and not any(said in out for said in ("Usable message", "Encoded capacity", "Capacity used", "Fits")),
               "an incomplete JPEG is inspected, not offered for embedding", out + err)
         found = result_of(run("info", "--in", "cut.jpg", "--json"))
-        check(found.get("input_incomplete") is True and "max_message_bytes" in found, "its JSON is unchanged", found)
+        check(found.get("input_incomplete") is True and found.get("embeddable") is False and "fits" not in found
+              and found.get("max_message_bytes", 0) > 0,
+              "its JSON gives theoretical capacity and says it cannot be embedded into", found)
+        for protocol in ("classic", "mosaic"):
+            r = run("info", "--in", "cut.jpg", "--message", "hello", "--protocol", protocol, "--json")
+            found = result_of(r)
+            check(r.returncode == 0 and found.get("status") == "OK" and found.get("fits") is False
+                  and found.get("embeddable") is False and found.get("input_incomplete") is True,
+                  f"an incomplete JPEG never fits ({protocol})", show(r))
+            whole_found = result_of(run("info", "--in", "whole.jpg", "--message", "hello", "--protocol", protocol,
+                                        "--json"))
+            check(whole_found.get("fits") is True and "embeddable" not in whole_found
+                  and "input_incomplete" not in whole_found, f"a complete JPEG is as before ({protocol})", whole_found)
+
+        # --- Classic packet diagnostics -----------------------------------------------------------------------------
+        for number, message in enumerate(("hello", "\u00e9\u4e16\U0001F600" * 7, "")):
+            for extra in ([], ["--key", "k"]):
+                label = f"{len(message.encode())} bytes{' keyed' if extra else ''}"
+                marked = work / "diag.png"
+                marked.unlink(missing_ok=True)
+                made = result_of(run("embed", "--in", "small.png", "--out", "diag.png", "--message", message, "--json",
+                                     *extra))
+                expected = (56, 8 * len(message.encode()))
+                check((made.get("overhead_bits"), made.get("effective_payload_bits")) == expected,
+                      f"embed packet fields, {label}", made)
+                for command in ("extract", "verify"):
+                    found = result_of(run(command, "--in", "diag.png", "--json", *extra))
+                    check(found.get("status") == "PASS"
+                          and (found.get("overhead_bits"), found.get("effective_payload_bits")) == expected,
+                          f"{command} packet fields, {label}", found)
+        for command in ("extract", "verify"):
+            found = result_of(run(command, "--in", "small.png", "--json"))
+            check(found.get("status") == "FAIL" and found.get("overhead_bits") == 0
+                  and found.get("effective_payload_bits") == 0, f"{command} packet fields stay 0 without a watermark",
+                  found)
+
+        # --- step search across orientations ------------------------------------------------------------------------
+        # An Engine that reused one buffer for the eight step-search candidates lost watermarks that had been both made
+        # at another step and turned. Each of the eight ways of turning a square picture must be recovered.
+        # Blocks of widely different brightness, so that reading a step-33.9 watermark at step 30 cannot line up by chance.
+        noise = random.Random(9)
+        levels = [[noise.randrange(30, 222) for _ in range(160)] for _ in range(160)]
+        write_rows(work / "square.png", 640,
+                   [[bytes((levels[y // 4][x // 4],) * 3) for x in range(640)] for y in range(640)])
+        r = run("embed", "--in", "square.png", "--out", "stepped.png", "--message", "turned", "--step", "33.9")
+        check(r.returncode == 0, "embed at a step the search covers", show(r))
+        side, rows = read_png_rows(work / "stepped.png")
+        for name, turned in orientations(rows):
+            write_rows(work / "turned.png", side, turned)
+            r = run("extract", "--in", "turned.png", "--json")
+            check(result_of(r).get("status") == "FAIL", f"{name}: the exact step alone does not recover", show(r))
+            r = run("extract", "--in", "turned.png", "--step-search", "--json")
+            found = result_of(r)
+            check(found.get("decoded_message") == "turned" and abs(found.get("step_used", 0) - 33.9) < 0.01,
+                  f"{name}: recovered by step search", show(r))
 
         for arguments, said in ((["info", "--in", ""], "--in requires a non-empty image path."),
                                 (["embed", "--in", "small.png", "--out", "", "--message", "m"],
