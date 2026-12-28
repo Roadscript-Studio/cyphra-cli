@@ -1,4 +1,4 @@
-let input = "tests/fixtures/input/camera.jpg"
+let input = "tests/fixtures/input/sample.jpg"
 let output = "roadscript_mosaic_example.png"
 let debug_json = "roadscript_mosaic_example.json"
 let debug_svg = "roadscript_mosaic_example.svg"

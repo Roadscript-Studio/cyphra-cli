@@ -23,7 +23,7 @@ int main() {
 
     const auto parsed = parseWorkflowScript(
         "lower.rsx",
-        "let input = \"tests/fixtures/input/input.jpg\"\n"
+        "let input = \"tests/fixtures/input/sample.jpg\"\n"
         "let outputs = [\"a.png\", \"b.png\"]\n"
         "embed {\n"
         "  in: input\n"
@@ -66,7 +66,7 @@ int main() {
     if (int rc = require(embedStep.kind == WorkflowStepKind::Command, "first step should be command")) return rc;
     if (int rc = require(embedStep.command.has_value(), "embed command should be present")) return rc;
     if (int rc = require(embedStep.command->kind == CommandKind::Embed, "first command should be embed")) return rc;
-    if (int rc = require(embedStep.command->options.inputPath == "tests/fixtures/input/input.jpg", "embed input mismatch")) return rc;
+    if (int rc = require(embedStep.command->options.inputPath == "tests/fixtures/input/sample.jpg", "embed input mismatch")) return rc;
     if (int rc = require(embedStep.command->options.outputPath == "classic.png", "embed output mismatch")) return rc;
     if (int rc = require(embedStep.command->options.message == "hello classic", "embed message mismatch")) return rc;
     if (int rc = require(embedStep.command->options.protocol == roadscript::watermark::Protocol::Classic, "embed protocol mismatch")) return rc;

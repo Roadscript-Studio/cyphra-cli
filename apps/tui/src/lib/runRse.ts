@@ -21,8 +21,8 @@ const HELP_LINES: ReadonlyArray<RunRseResult> = [
 	{ kind: 'hint', text: 'TUI-local command:' },
 	{ kind: 'system', text: '  clear' },
 	{ kind: 'hint', text: 'Examples:' },
-	{ kind: 'system', text: '  info --in ./tests/fixtures/input/input.jpg' },
-	{ kind: 'system', text: '  embed --in ./tests/fixtures/input/input.jpg --out ./rse.png --message hello --overwrite' },
+	{ kind: 'system', text: '  info --in ./tests/fixtures/input/sample.jpg' },
+	{ kind: 'system', text: '  embed --in ./tests/fixtures/input/sample.jpg --out ./rse.png --message hello --overwrite' },
 	{ kind: 'system', text: '  extract --in ./rse.png' },
 	{ kind: 'system', text: '  verify --in ./rse.png' },
 ] as const;

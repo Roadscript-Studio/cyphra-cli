@@ -1,24 +1,15 @@
 # Classic Verification Edge Cases
 
-This directory holds optional reference artifacts for a small set of Classic
-verification edge cases used during manual regression checks:
+This note records two images from the COCO `val2017` set that are useful for
+manual Classic verification checks:
 
 - `000000020333.jpg`
 - `000000035279.jpg`
 
-These cases are useful because they let the CLI and tooling be exercised
-against repeatable non-success outcomes without relying on private datasets.
-
-If local preserved artifacts are available, the filenames in this directory are
-intended to follow:
-
-- `000000020333_original.jpg`
-- `000000020333_embedded.png`
-- `000000035279_original.jpg`
-- `000000035279_embedded.png`
-
-These assets are optional debugging fixtures rather than a required part of the
-automated test suite.
+They let the CLI and tooling be exercised against repeatable non-success
+outcomes. No COCO image or derived file is stored in this repository; obtain the
+dataset yourself (see [corpus evaluation](../../../../docs/corpus_eval.md)) and
+follow its terms. These checks are not part of the automated test suite.
 
 ## Reproduction
 

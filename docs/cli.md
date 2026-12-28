@@ -36,7 +36,7 @@ Classic embed and verify:
 ```bash
 ./build/rse embed \
   --protocol classic \
-  --in tests/fixtures/input/input.jpg \
+  --in tests/fixtures/input/sample.jpg \
   --out ./rse_classic.png \
   --message "hello roadscript"
 
@@ -50,7 +50,7 @@ Protocol planning with `info`:
 ```bash
 ./build/rse info \
   --protocol mosaic \
-  --in tests/fixtures/input/input.jpg
+  --in tests/fixtures/input/sample.jpg
 ```
 
 ## JSON Mode

@@ -51,7 +51,7 @@ first run.
 ```bash
 ./build/rse embed \
   --protocol classic \
-  --in tests/fixtures/input/input.jpg \
+  --in tests/fixtures/input/sample.jpg \
   --out ./rse_classic.png \
   --message "hello roadscript"
 

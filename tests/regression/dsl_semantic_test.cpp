@@ -28,7 +28,7 @@ int main() {
 
     const auto validProgram = parseWorkflowScript(
         "valid.rsx",
-        "let input = \"tests/fixtures/input/input.jpg\"\n"
+        "let input = \"tests/fixtures/input/sample.jpg\"\n"
         "let outputs = [\"a.png\", \"b.png\"]\n"
         "info { in: input protocol: classic layout: center_ring json: true }\n"
         "for out_file in outputs {\n"

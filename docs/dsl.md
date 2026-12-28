@@ -15,7 +15,7 @@ The runtime is intentionally conservative:
 Example:
 
 ```rsx
-let input = "tests/fixtures/input/input.jpg"
+let input = "tests/fixtures/input/sample.jpg"
 let output = "rse_classic.png"
 
 embed {

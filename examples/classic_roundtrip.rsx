@@ -1,4 +1,4 @@
-let input = "tests/fixtures/input/input.jpg"
+let input = "tests/fixtures/input/sample_portrait.jpg"
 let output = "roadscript_classic_example.png"
 
 embed {

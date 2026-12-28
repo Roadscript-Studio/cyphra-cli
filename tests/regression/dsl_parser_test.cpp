@@ -22,7 +22,7 @@ int main() {
 
     const std::string script =
         "# workflow comment\n"
-        "let input = \"tests/fixtures/input/input.jpg\"\n"
+        "let input = \"tests/fixtures/input/sample.jpg\"\n"
         "let outputs = [\"a.png\", \"b.png\"]\n"
         "// glob loop comment\n"
         "for file in glob(\"photos/*.jpg\") {\n"
