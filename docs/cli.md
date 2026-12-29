@@ -60,7 +60,11 @@ Most operational commands support `--json` for machine-readable output.
 A failed command prints one JSON object with `"status": "FAIL"`, an `error` message and an `error_code`. A message
 that is too long for the image is classified as `insufficient_capacity`, for both protocols, not as the general
 `processing_error`. Earlier source versions sent no `error_code`, so scripts written for them should now match on the
-code rather than on the text of `error`. The [quick start](quickstart.md#behaviour-you-can-rely-on) lists all the codes.
+code rather than on the text of `error`.
+
+`unsupported_output_format` means that `--out` does not name a format `embed` writes. `output_encoding_failed` means that the format is supported but its encoder could not encode this picture, for example because a side is longer than the format allows. Earlier source versions reported the second case as `unsupported_output_format`, so a script that matched that code for both needs both now. A failure for lack of memory is `out_of_memory`.
+
+The [quick start](quickstart.md#behaviour-you-can-rely-on) lists all the codes.
 `info --message` is not a failure when the message does not fit: it succeeds and reports `"fits": false`.
 
 For an incomplete JPEG, `info --json` still gives the capacity that the image's dimensions would allow, together with

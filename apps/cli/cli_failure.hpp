@@ -12,6 +12,7 @@ namespace roadscript::cli {
         inline constexpr std::string_view kInputNotFound = "input_not_found";
         inline constexpr std::string_view kInvalidImage = "invalid_image";
         inline constexpr std::string_view kUnsupportedOutput = "unsupported_output_format";
+        inline constexpr std::string_view kEncodingFailed = "output_encoding_failed";
         inline constexpr std::string_view kOutputWrite = "output_write_failed";
         inline constexpr std::string_view kVerification = "verification_failed";
         inline constexpr std::string_view kPathConflict = "path_conflict";

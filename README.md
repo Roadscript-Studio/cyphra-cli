@@ -63,7 +63,7 @@ Status of the current source, as planned for the first release (v0.1.0).
 
 ### Supported images
 
-Input: PNG, JPEG, WebP and BMP (8-bit). Output: PNG (recommended), BMP. Lossy outputs (`.jpg`, `.webp`) are accepted but can damage the watermark. TIFF, GIF, HEIC, AVIF, RAW and PDF are not supported. Metadata is not copied to the output, and the output PNG always has an alpha channel. Details and limits are in the [quick start](docs/quickstart.md).
+Input: PNG, JPEG, WebP and BMP (8-bit). Output: PNG (recommended), BMP and WebP, which are lossless, and JPEG, which is lossy and can damage the watermark. Other formats are not supported. Metadata is not copied to the output. Transparency is kept by PNG, BMP and WebP output; `embed` warns when `.jpg` output would drop it. Details and limits are in the [quick start](docs/quickstart.md).
 
 ### Privacy
 

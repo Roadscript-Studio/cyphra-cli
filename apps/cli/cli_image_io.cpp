@@ -2,11 +2,15 @@
 
 #include <opencv2/imgcodecs.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 #include <vector>
 
 namespace roadscript::cli {
@@ -145,7 +149,95 @@ namespace roadscript::cli {
             }
             return 1;
         }
+        // The checksum PNG puts after each chunk, over its type and data.
+        std::uint32_t pngChecksum(const unsigned char *data, std::size_t size) {
+            std::uint32_t crc = 0xffffffffu;
+            for (std::size_t i = 0; i < size; ++i) {
+                crc ^= data[i];
+                for (int bit = 0; bit < 8; ++bit) {
+                    crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+                }
+            }
+            return crc ^ 0xffffffffu;
+        }
+
+        // `grey` holds the file's samples, as they are at 8 bits and scaled exactly to 0..255 below that (the decoder
+        // repeats their bits), so scaling the transparent sample the same way makes the comparison exact.
+        cv::Mat greyWithTransparency(const cv::Mat &grey, int bitDepth, int transparentSample) {
+            const int transparent = transparentSample * (255 / ((1 << bitDepth) - 1));
+            cv::Mat out(grey.rows, grey.cols, CV_8UC4);
+            for (int y = 0; y < grey.rows; ++y) {
+                const std::uint8_t *in = grey.ptr<std::uint8_t>(y);
+                cv::Vec4b *pixel = out.ptr<cv::Vec4b>(y);
+                for (int x = 0; x < grey.cols; ++x) {
+                    pixel[x] = cv::Vec4b(in[x], in[x], in[x], in[x] == transparent ? 0 : 255);
+                }
+            }
+            return out;
+        }
     } // namespace
+
+    std::optional<PngHeader> readPngHeader(const std::string &path) {
+        std::ifstream in(path, std::ios::binary);
+        std::array<unsigned char, 29> start{}; // signature, then IHDR: length, type and 13 bytes of data
+        if (!in || !readAt(in, 0, start.data(), start.size()) ||
+            std::memcmp(start.data(), "\x89PNG\r\n\x1a\n", 8) != 0 || std::memcmp(start.data() + 12, "IHDR", 4) != 0) {
+            return std::nullopt;
+        }
+        PngHeader header;
+        header.bitDepth = start[24];
+        header.colorType = start[25];
+        const int depth = header.bitDepth;
+        if (header.colorType != 0 || (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16)) {
+            return header;
+        }
+        // tRNS comes before the image data. Every step moves forward, so the file's length bounds the walk.
+        std::uint64_t at = 8;
+        std::array<unsigned char, 8> chunk{};
+        while (readAt(in, at, chunk.data(), chunk.size())) {
+            const std::uint32_t length = be32(chunk.data());
+            if (std::memcmp(chunk.data() + 4, "IDAT", 4) == 0 || std::memcmp(chunk.data() + 4, "IEND", 4) == 0) {
+                break;
+            }
+            if (std::memcmp(chunk.data() + 4, "tRNS", 4) == 0 && length == 2) {
+                std::array<unsigned char, 10> body{}; // type, two bytes of data, checksum
+                if (!readAt(in, at + 4, body.data(), body.size())) {
+                    break;
+                }
+                if (pngChecksum(body.data(), 6) == be32(body.data() + 6)) {
+                    // Only the low bits that the depth has count, as the PNG specification requires.
+                    header.transparentGrey = static_cast<int>(((body[4] << 8) | body[5]) & ((1u << depth) - 1u));
+                    break;
+                }
+            }
+            at += 12 + static_cast<std::uint64_t>(length);
+        }
+        return header;
+    }
+
+    bool isSupportedOutputPath(const std::string &path) {
+        const std::string extension = fs::path(path).extension().string();
+        // The image library picks its writer from the letters and digits after the last dot, in any case, so that part
+        // of the name is what counts here as well.
+        std::string format;
+        for (std::size_t i = 1; i < extension.size() && std::isalnum(static_cast<unsigned char>(extension[i])); ++i) {
+            format += static_cast<char>(std::tolower(static_cast<unsigned char>(extension[i])));
+        }
+        static constexpr std::array<std::string_view, 8> kWritable{
+            "png", "apng", "jpg", "jpeg", "jpe", "webp", "bmp", "dib"};
+        if (std::find(kWritable.begin(), kWritable.end(), format) == kWritable.end()) {
+            return false;
+        }
+        try {
+            return cv::haveImageWriter(path);
+        } catch (const cv::Exception &) {
+            return false;
+        }
+    }
+
+    std::string unsupportedOutputMessage(const std::string &path) {
+        return "cannot write " + path + ": unsupported output format. Supported formats: PNG, JPEG, WebP and BMP.";
+    }
 
     int readExifOrientation(const std::string &path) {
         std::ifstream in(path, std::ios::binary);
@@ -284,13 +376,23 @@ namespace roadscript::cli {
             return result;
         }
         // IMREAD_UNCHANGED keeps alpha and depth and never applies EXIF orientation itself, so it is applied once, here.
+        // The codec libraries allocate with malloc, which the OpenCV and C++ failure hooks do not see. errno tells a
+        // refused allocation apart from a file that cannot be decoded.
+        errno = 0;
         cv::Mat stored = cv::imread(path, cv::IMREAD_UNCHANGED);
         if (stored.empty()) {
-            result.status = ImageLoadStatus::Undecodable;
+            result.status = errno == ENOMEM ? ImageLoadStatus::OutOfMemory : ImageLoadStatus::Undecodable;
             return result;
         }
         result.orientation = readExifOrientation(path);
         result.image = applyExifOrientation(stored, result.orientation);
+        // The decoder returns a grey-scale PNG's samples alone and drops the value that tRNS makes transparent.
+        if (result.image.type() == CV_8UC1) {
+            const std::optional<PngHeader> png = readPngHeader(path);
+            if (png && png->transparentGrey && png->bitDepth <= 8) {
+                result.image = greyWithTransparency(result.image, png->bitDepth, *png->transparentGrey);
+            }
+        }
         return result;
     }
 } // namespace roadscript::cli

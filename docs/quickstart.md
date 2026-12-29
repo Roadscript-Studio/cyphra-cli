@@ -98,6 +98,8 @@ rse run examples/classic_roundtrip.rsx
 rse run examples/batch_info.rsx
 ```
 
+`--dry-run` lists the steps without running them, and checks that each planned `embed` step names a supported output format; it exits with status 1 if one does not. It reads no pictures, so it does not tell whether a picture can be encoded or its message recovered. Conditions and `glob(...)` are judged against the files that exist at that moment, and the summary says when `embed` steps were therefore not checked.
+
 Running a workflow again refuses to replace the files it wrote before. Authorise that with `rse run <file> --overwrite`, or with `overwrite: true` on a step.
 
 See the DSL reference (`docs/dsl.md` in the source repository) for the syntax. A workflow stops at the first failing step.
@@ -107,12 +109,16 @@ See the DSL reference (`docs/dsl.md` in the source repository) for the syntax. A
 | | |
 |---|---|
 | Input | PNG, JPEG, WebP, BMP (8-bit; colour, grey-scale, or with an alpha channel) |
-| Output | **Use `.png`.** The watermark is stored in the pixel data, so a lossless format is safest. `.bmp` also works. `.jpg` and `.webp` are accepted, but recompressing or editing such a file later can damage the watermark. |
+| Output | **Use `.png`.** The watermark is stored in the pixel data, so a lossless format is safest; `.bmp` and `.webp` output is lossless too. `.jpg` is lossy and can damage the watermark, as can recompressing or editing a watermarked file later. The names `.apng`, `.jpeg`, `.jpe` and `.dib` work as well, in any case. Any other name is refused. |
 | Not supported | TIFF, GIF, HEIC/HEIF, AVIF, JPEG 2000, RAW, PDF and others. The program reports `failed to load input image`. |
 
 Things to know about images:
 
-* The output PNG is always written with an alpha channel. For an input without transparency the alpha channel is fully opaque.
+* An alpha channel is kept, not added. A PNG, BMP or WebP made from an input without one has three colour channels (a grey-scale input is written in colour). An input has an alpha channel when it stores one, or when it marks a colour or grey value as transparent. PNG and BMP then keep it, opaque or not; `.webp` keeps it only when some pixel is not fully opaque.
+* A grey-scale PNG that marks one grey value as transparent keeps that transparency. The output stores it as an alpha channel.
+* If the input has transparent or partly transparent pixels and the output format cannot keep them (`.jpg`), `embed` still succeeds, and warns on standard error, also with `--json`. The output is opaque.
+* `.webp` output keeps the colour under fully transparent pixels, which the watermark needs, so a picture with a large transparent area gives a larger file than tools that discard that colour.
+* A format's own limits still apply: a side longer than 16383 pixels does not fit in `.webp`, or longer than 65500 in `.jpg`. `embed` then fails with `output_encoding_failed` and writes nothing; use `.png`.
 * Metadata (EXIF, colour profile, other chunks) is **not** copied to the output.
 * EXIF orientation is applied when an image is read, so the output is upright and carries no orientation tag. Reported width and height are those of the upright picture.
 * `embed` checks every result: it writes a temporary file next to `--out`, recovers the message from that file, and only then puts it in place. If the check fails, nothing is written and any existing file is left as it was.
@@ -122,20 +128,33 @@ Things to know about images:
 
 ## Large images
 
-Processing uses the full resolution; nothing is downsampled. Measured with a pre-release build on one Apple M1 Pro Mac with 16 GB of memory (synthetic photographs, PNG input, embedding then recovery). Embedding includes the verification of the new file. Memory is the peak memory footprint. Times rise when the computer is busy, so treat these as indicative, not guarantees:
+Processing uses the full resolution; nothing is downsampled. The figures below were measured with a pre-release build on one Apple M1 Pro Mac with 16 GB of memory, using synthetic photographs saved as PNG without transparency, PNG output and the default settings. Memory is the peak memory footprint of the `rse` process. Treat them as representative, not guaranteed: times rise when the computer is busy, and both depend on the picture. No other hardware or operating system has been measured.
 
-| Image | Embed time | Embed peak memory | Extract time | Extract peak memory |
+The default (Classic) protocol (embed includes verifying the new file):
+
+| Image | Embed time | Embed peak memory | Extract or verify time | Extract or verify peak memory |
 |---|---|---|---|---|
-| 12 MP (4000 × 3000) | 0.9–1.1 s | about 1.2 GB | about 0.3 s | about 0.5 GB |
-| 24 MP (6000 × 4000) | 1.9–3.2 s | up to 2.3 GB | about 0.6 s | about 1.0 GB |
-| 48 MP (8000 × 6000) | 4.5–6.7 s | up to 4.6 GB | about 1.2 s | about 2.1 GB |
+| 12 MP (4000 × 3000) | about 0.8 s | about 0.3 GB | about 0.2 s | about 0.12 GB |
+| 24 MP (6000 × 4000) | about 1.5 s | about 0.55 GB | about 0.4 s | about 0.2 GB |
+| 48 MP (8000 × 6000) | about 3 s | about 1.1 GB | about 0.8 s | about 0.4 GB |
 
-Memory use is roughly proportional to the pixel count. If your computer has too little memory the operation fails; use `--max-pixels`, `--max-width` and `--max-height` to set limits you are comfortable with.
+Recovery that finds nothing (no watermark, or the wrong key) takes longer and needs more memory: at 48 MP about 1.4 s and 0.6 GB, or about 2.5 s and 0.9 GB with `--step-search`.
+
+Writing `.webp` costs more than writing PNG: in one check at 24 MP, `embed` needed about 0.7 to 0.9 GB and several times as long.
+
+The experimental Mosaic protocol needs considerably more:
+
+| Image | Embed time | Embed peak memory | Extract or verify time | Extract or verify peak memory |
+|---|---|---|---|---|
+| 12 MP (4000 × 3000) | about 0.9 s | about 0.85 GB | about 0.3 s | about 0.5 GB |
+| 24 MP (6000 × 4000) | about 2 s | about 1.7 GB | about 0.5 s | about 1.0 GB |
+
+The sizes listed are the sizes measured, not limits. Memory use is roughly proportional to the pixel count, and a workflow over images of different sizes can peak somewhat higher than its largest step (about a third higher in one test). If your computer has too little memory the operation fails; use `--max-pixels`, `--max-width` and `--max-height` to set limits you are comfortable with.
 
 ## Behaviour you can rely on
 
 * **Exit status:** `0` success; `1` the command was understood but did not succeed (unreadable input, message too long, output already exists, no watermark recovered, failed workflow step); `2` the command line or key was wrong and nothing was processed (unknown flag, missing, empty or invalid value, empty key or unset key variable). Ctrl-C ends the program by signal.
-* **Output streams:** results go to standard output; errors, warnings and progress go to standard error. With `--json`, success and failure are each one JSON object on standard output. A failure has `"status": "FAIL"`, an `error` and an `error_code`: `invalid_arguments`, `invalid_key`, `input_not_found`, `invalid_image`, `incomplete_image`, `image_too_large`, `limit_exceeded`, `insufficient_capacity`, `recovery_failed`, `verification_failed`, `output_exists`, `path_conflict`, `unsupported_output_format`, `output_write_failed`, `out_of_memory`, `interrupted` or `processing_error`. `rse run` has no JSON mode.
+* **Output streams:** results go to standard output; errors, warnings and progress go to standard error. With `--json`, success and failure are each one JSON object on standard output. A failure has `"status": "FAIL"`, an `error` and an `error_code`: `invalid_arguments`, `invalid_key`, `input_not_found`, `invalid_image`, `incomplete_image`, `image_too_large`, `limit_exceeded`, `insufficient_capacity`, `recovery_failed`, `verification_failed`, `output_exists`, `path_conflict`, `unsupported_output_format`, `output_encoding_failed`, `output_write_failed`, `out_of_memory`, `interrupted` or `processing_error`. `rse run` has no JSON mode.
 * **Progress:** for large images on a terminal, the stage being worked on is named. Nothing is added when output is redirected, with `--json`, or in workflows.
 * **Recovered text** is shown in its own section, every line marked with `|`, with control and text-direction characters written as `\u{XXXX}`. `--json` carries the exact message.
 * **Keys:** an empty key, key-file path or variable name is refused rather than treated as no key. Keys are used exactly as given (a key file's trailing line breaks are ignored) and are never printed.

@@ -21,6 +21,8 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -74,7 +76,7 @@ namespace roadscript::cli {
 
         int reportLoadFailure(bool jsonMode, const LoadedImage &loaded, const std::string &path,
                               const std::string &example) {
-            if (allocationFailed()) {
+            if (allocationFailed() || loaded.status == ImageLoadStatus::OutOfMemory) {
                 return reportOutOfMemory(jsonMode, "Nothing was written.");
             }
             const std::string_view code = loaded.status == ImageLoadStatus::NotFound
@@ -185,17 +187,6 @@ namespace roadscript::cli {
             return fs::path(path).extension().string();
         }
 
-        bool canEncodeTo(const std::string &path) {
-            if (fileExtension(path).empty()) {
-                return false;
-            }
-            try {
-                return cv::haveImageWriter(path);
-            } catch (const cv::Exception &) {
-                return false;
-            }
-        }
-
         cv::Mat ensureBGRA(const cv::Mat &image) {
             if (image.empty()) {
                 throw std::runtime_error("image is empty");
@@ -236,8 +227,43 @@ namespace roadscript::cli {
             }
         }
 
+        constexpr const char *kTransparencyLostWarning =
+            "The selected output format does not support transparency. The output image is opaque.";
+
+        // The smallest alpha value in the picture: 255 when it is opaque, 0 when some pixel is fully transparent.
+        int lowestAlpha(const cv::Mat &bgra) {
+            int lowest = 255;
+            for (int y = 0; y < bgra.rows && lowest > 0; ++y) {
+                const cv::Vec4b *row = bgra.ptr<cv::Vec4b>(y);
+                for (int x = 0; x < bgra.cols; ++x) {
+                    lowest = std::min<int>(lowest, row[x][3]);
+                }
+            }
+            return lowest;
+        }
+
+        // WebP output is lossless, but by default the encoder discards the colour under fully transparent pixels, which
+        // carries part of the watermark. Only such a picture is encoded with that colour preserved, so other files stay
+        // as they were.
+        std::vector<int> encodingOptions(const std::string &extension, int leastAlpha) {
+#if CV_VERSION_MAJOR >= 5
+            std::string format = extension;
+            for (char &c : format) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            if (leastAlpha == 0 && format.rfind(".webp", 0) == 0) {
+                return {cv::IMWRITE_WEBP_LOSSLESS_MODE, cv::IMWRITE_WEBP_LOSSLESS_PRESERVE_COLOR};
+            }
+#else
+            static_cast<void>(extension);
+            static_cast<void>(leastAlpha);
+#endif
+            return {};
+        }
+
         struct VerificationOutcome {
             bool passed = false;
+            bool keptAlpha = false; // the encoded file has an alpha channel
             bool outOfMemory = false;
             std::string detail;
             double milliseconds = 0.0;
@@ -250,8 +276,9 @@ namespace roadscript::cli {
             const LoadedImage written = loadOrientedImage(path);
             if (written.status != ImageLoadStatus::Ok) {
                 outcome.detail = "the encoded file could not be read back";
-                outcome.outOfMemory = allocationFailed();
+                outcome.outOfMemory = allocationFailed() || written.status == ImageLoadStatus::OutOfMemory;
             } else {
+                outcome.keptAlpha = written.image.channels() == 4;
                 roadscript::watermark::DecodeOptions decodeOptions;
                 decodeOptions.protocol = options.protocol;
                 decodeOptions.step = options.step;
@@ -594,12 +621,9 @@ namespace roadscript::cli {
                 return reportFailure(options.json, error_code::kOutputWrite,
                                      "cannot write " + options.outputPath + ": " + *problem);
             }
-            if (!canEncodeTo(options.outputPath)) {
-                return reportFailure(
-                    options.json,
-                    error_code::kUnsupportedOutput,
-                    "cannot write " + options.outputPath + ": unsupported output format. Use .png, .jpg or .webp."
-                );
+            if (!isSupportedOutputPath(options.outputPath)) {
+                return reportFailure(options.json, error_code::kUnsupportedOutput,
+                                     unsupportedOutputMessage(options.outputPath));
             }
             std::string existingNote;
             if (const auto existing = findExistingOutput(command, existingNote)) {
@@ -626,23 +650,22 @@ namespace roadscript::cli {
                     std::string(argv0) + " embed --in photo.jpg --out marked.png --message \"hello\""
                 );
             }
-            const cv::Mat &inputImage = loaded.image;
-            if (checkImageGuardrails(inputImage, command) != 0 ||
+            if (checkImageGuardrails(loaded.image, command) != 0 ||
                 checkMessageGuardrail(options.message, command) != 0) {
                 return kExitFailure;
             }
 
             const bool mosaic = roadscript::watermark::isMosaicProtocol(options.protocol);
             const ClassicCapacity capacity =
-                classicCapacity(inputImage.cols, inputImage.rows, usesKeyedShuffle(options.layout));
+                classicCapacity(loaded.image.cols, loaded.image.rows, usesKeyedShuffle(options.layout));
             if (!mosaic && options.message.size() > static_cast<std::size_t>(capacity.maxMessageBytes)) {
                 return reportTooLong(options, options.message.size(), capacity.maxMessageBytes,
-                                     inputImage.cols, inputImage.rows);
+                                     loaded.image.cols, loaded.image.rows);
             }
 
             cv::Mat inputBGRA;
             try {
-                inputBGRA = ensureBGRA(inputImage);
+                inputBGRA = ensureBGRA(loaded.image);
             } catch (const std::runtime_error &e) {
                 return reportFailure(options.json, error_code::kInvalidImage,
                                      std::string(e.what()) + " (8-bit grayscale, color or color with alpha only)");
@@ -651,6 +674,9 @@ namespace roadscript::cli {
             const int width = inputBGRA.cols;
             const int height = inputBGRA.rows;
             stages.setImage(width, height);
+            const bool sourceHasAlpha = loaded.image.channels() == 4;
+            // inputBGRA has the same color and alpha values, so the decoded picture is not needed again.
+            loaded.image.release();
 
             cv::Mat outputBGRA(inputBGRA.rows, inputBGRA.cols, inputBGRA.type());
             stages.begin("Embedding watermark");
@@ -682,11 +708,12 @@ namespace roadscript::cli {
                 );
             }
 
-            const double snr = signalToNoiseDb(inputImage, outputBGRA);
+            const double snr = signalToNoiseDb(inputBGRA, outputBGRA);
+            const int leastAlpha = sourceHasAlpha ? lowestAlpha(inputBGRA) : 255;
+            const bool sourceTransparent = leastAlpha < 255;
             // Nothing below reads the input pixels. Freeing them here keeps them out of the memory that
             // encoding and verification need. outputBGRA is freed as soon as it has been written out.
             inputBGRA.release();
-            loaded.image.release();
             const double embedTimeMs =
                 std::chrono::duration<double, std::milli>(embedEnd - embedStart).count();
             const std::string embedLayout =
@@ -702,20 +729,29 @@ namespace roadscript::cli {
             const std::string extension = fileExtension(options.outputPath);
             const std::string saveFailure = "failed to save output image: " + options.outputPath;
             stages.begin("Encoding output");
+            // The Engine works in BGRA. A picture that had no alpha channel is written without one; a picture that had
+            // one keeps it, opaque or not.
+            cv::Mat marked = sourceHasAlpha ? outputBGRA : ensureBGR(outputBGRA);
+            outputBGRA.release();
             std::vector<unsigned char> encoded;
             bool encodedOk = false;
+            const std::vector<int> encodeOptions = encodingOptions(extension, leastAlpha);
+            // errno tells a refused allocation inside a codec library, which the failure hooks do not see, apart from a
+            // picture that the encoder cannot hold.
+            errno = 0;
             try {
-                encodedOk = cv::imencode(extension, outputBGRA, encoded);
+                encodedOk = cv::imencode(extension, marked, encoded, encodeOptions);
             } catch (const cv::Exception &e) {
-                if (allocationFailed() || e.code == cv::Error::StsNoMem) {
+                if (e.code == cv::Error::StsNoMem || mentionsAllocationFailure(e.what())) {
                     return reportOutOfMemory(options.json, "Nothing was written.");
                 }
             }
-            if (allocationFailed()) {
+            const bool encodingSucceeded = encodedOk && !encoded.empty();
+            if (allocationFailed() || (!encodingSucceeded && errno == ENOMEM)) {
                 return reportOutOfMemory(options.json, "Nothing was written.");
             }
-            if (!encodedOk || encoded.empty()) {
-                return reportFailure(options.json, error_code::kUnsupportedOutput,
+            if (!encodingSucceeded) {
+                return reportFailure(options.json, error_code::kEncodingFailed,
                                      saveFailure + " (the image could not be encoded as " + extension + ")");
             }
 
@@ -726,7 +762,7 @@ namespace roadscript::cli {
             }
             const std::uintmax_t outputBytes = encoded.size();
             std::vector<unsigned char>().swap(encoded);
-            outputBGRA.release();
+            marked.release();
 
             stages.begin("Verifying watermark");
             const VerificationOutcome verification = verifyEncodedFile(output.temporaryPath(), options);
@@ -755,6 +791,10 @@ namespace roadscript::cli {
                                          saveFailure + " (" + writeError + ")");
             }
             const double totalTimeMs = millisecondsSince(start);
+            // Judged from the file that was written, not from its name. Standard error keeps --json output unchanged.
+            if (sourceTransparent && !verification.keptAlpha) {
+                printWarningLine(std::cerr, kTransparencyLostWarning);
+            }
 
             if (options.json) {
                 bool first = true;

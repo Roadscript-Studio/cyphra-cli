@@ -200,6 +200,41 @@ def main():
         turned = dict(interface.orientations(rows))["mirrored, 90 degrees"]
         interface.write_rows(work / "turned.png", side, turned)
 
+        # A grey picture whose transparency is restored after decoding, and the two encoders that allocate on their own.
+        grey = work / "grey.png"
+
+        def png_chunk(kind, data):
+            return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+
+        scanlines = b"".join(b"\0" + bytes(levels[y // 4][x // 4] for x in range(640)) for y in range(480))
+        grey.write_bytes(b"\x89PNG\r\n\x1a\n"
+                         + png_chunk(b"IHDR", (640).to_bytes(4, "big") + (480).to_bytes(4, "big") + bytes((8, 0, 0, 0, 0)))
+                         + png_chunk(b"tRNS", bytes((0, levels[0][0]))) + png_chunk(b"IDAT", zlib.compress(scanlines, 1))
+                         + png_chunk(b"IEND", b""))
+        for extension in ("webp", "jpg"):
+            subprocess.run([binary, "embed", "--in", "square.png", "--out", f"made.{extension}", "--message", "codec"],
+                           cwd=work, check=True, capture_output=True)
+        for name, arguments in {
+            "embed grey transparency": ["embed", "--in", str(grey), "--out", "kept.png", "--overwrite", "--message", "m"],
+            "embed to webp": ["embed", "--in", str(grey), "--out", "kept.webp", "--overwrite", "--message", "m"],
+            "embed to jpg": ["embed", "--in", "square.png", "--out", "kept.jpg", "--overwrite", "--message", "m"],
+            "extract webp": ["extract", "--in", "made.webp"],
+            "extract jpg": ["extract", "--in", "made.jpg"],
+        }.items():
+            kept = work / arguments[arguments.index("--out") + 1] if "--out" in arguments else None
+            report = work / "count.txt"
+            run(arguments + ["--json"], "count", report)
+            total = int(report.read_text())
+            wrong = []
+            for n in range(1, total + 1):
+                if kept:
+                    kept.write_bytes(previous)
+                r = run(arguments + ["--json"], f"nth:{n}")
+                if b'"error_code": "out_of_memory"' not in r.stdout or (kept and kept.read_bytes() != previous):
+                    wrong.append((n, r.returncode, r.stdout[-200:]))
+            check(total > 0 and not wrong, f"{name}: every failed allocation is reported as out of memory", str(wrong[:3]))
+            check(not leftovers(), f"{name}: sweep leaves no temporary files")
+
         sweeps = {
             "embed": replacing,
             "step search hit": ["extract", "--in", str(work / "turned.png"), "--step-search"],

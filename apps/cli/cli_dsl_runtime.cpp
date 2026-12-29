@@ -6,6 +6,8 @@
 #include "cli_dsl_lowering.hpp"
 #include "cli_dsl_parser.hpp"
 #include "cli_dsl_semantic.hpp"
+#include "cli_failure.hpp"
+#include "cli_image_io.hpp"
 #include "cli_print.hpp"
 #include "cli_report.hpp"
 
@@ -38,6 +40,8 @@ namespace roadscript::cli {
             std::string failedSource;
             std::string failedReason;
             std::vector<std::string> artifactPaths;
+            // Embed steps a dry run does not plan, so nothing about them is checked.
+            int unplannedEmbedSteps = 0;
         };
 
         struct RuntimeContext {
@@ -91,6 +95,18 @@ namespace roadscript::cli {
                         count += countCommandSteps(step.body);
                         break;
                 }
+            }
+            return count;
+        }
+
+        int countEmbedSteps(const std::vector<dsl::DslWorkflowStep> &steps) {
+            int count = 0;
+            for (const auto &step : steps) {
+                if (step.kind == dsl::WorkflowStepKind::Command && step.command.has_value() &&
+                    step.command->kind == CommandKind::Embed) {
+                    ++count;
+                }
+                count += countEmbedSteps(step.body) + countEmbedSteps(step.elseBody);
             }
             return count;
         }
@@ -368,6 +384,12 @@ namespace roadscript::cli {
             if (!context.stats.failedReason.empty()) {
                 printKeyValue(std::cout, "Failure detail", context.stats.failedReason);
             }
+            if (context.options.dryRun && context.stats.unplannedEmbedSteps > 0) {
+                // Conditions and globs are judged against the files that exist now, so such a step may still run.
+                printKeyValue(std::cout, "Formats not checked",
+                              std::to_string(context.stats.unplannedEmbedSteps) +
+                                  " embed step(s) that this dry run does not plan");
+            }
             if (!context.stats.artifactPaths.empty()) {
                 std::cout << "\n";
                 printSectionHeader(std::cout, "Artifacts");
@@ -438,6 +460,22 @@ namespace roadscript::cli {
                         printSectionHeader(std::cout, "Workflow Step " + std::to_string(stepNumber));
                         printKeyValue(std::cout, "Source", spanPrefix(step.span));
                         printWorkflowCommandPreview(command);
+                        // A dry run writes nothing, but whether the name can be written to is already known.
+                        if (command.kind == CommandKind::Embed &&
+                            !isSupportedOutputPath(command.options.outputPath)) {
+                            const std::string reason = unsupportedOutputMessage(command.options.outputPath);
+                            if (context.stats.failedSteps++ == 0) {
+                                context.stats.failedStepNumber = stepNumber;
+                                context.stats.failedCommand = std::string(commandKindName(command.kind));
+                                context.stats.failedSource = spanPrefix(step.span);
+                                context.stats.failedReason = reason;
+                            }
+                            printDiagnostic(
+                                std::cerr,
+                                dsl::Diagnostic{step.span, "step " + std::to_string(stepNumber) + " (" + step.label +
+                                    ") failed: " + reason}
+                            );
+                        }
                         continue;
                     }
 
@@ -498,6 +536,7 @@ namespace roadscript::cli {
                     const auto &chosen = conditionValue ? step.body : step.elseBody;
                     const auto &skipped = conditionValue ? step.elseBody : step.body;
                     context.stats.commandStepsSkipped += static_cast<int>(countCommandSteps(skipped));
+                    context.stats.unplannedEmbedSteps += countEmbedSteps(skipped);
 
                     if (context.options.dryRun) {
                         printSectionHeader(std::cout, "Workflow Condition");
@@ -526,6 +565,7 @@ namespace roadscript::cli {
 
                     if (matches.empty()) {
                         context.stats.commandStepsSkipped += static_cast<int>(countCommandSteps(step.body));
+                        context.stats.unplannedEmbedSteps += countEmbedSteps(step.body);
                         if (!context.options.dryRun) {
                             printSectionHeader(std::cout, "Workflow Loop");
                             printKeyValue(std::cout, "Source", spanPrefix(step.span));
@@ -663,6 +703,7 @@ namespace roadscript::cli {
         const double elapsedMs =
             std::chrono::duration<double, std::milli>(workflowEnd - workflowStart).count();
         printWorkflowSummary(context, elapsedMs);
-        return rc;
+        // A dry run goes on after a step it rejects, so that every planned step is checked.
+        return rc == 0 && context.stats.failedSteps > 0 ? kExitFailure : rc;
     }
 } // namespace roadscript::cli

@@ -13,6 +13,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -350,6 +351,399 @@ namespace {
         }
     }
 
+    // --- channels and transparency -------------------------------------------------------------------------------------
+
+    const std::string kOpaqueWarning =
+        "Warning: The selected output format does not support transparency. The output image is opaque.\n";
+
+    // Standard error may carry styling on a terminal; these runs are redirected, so it is plain.
+    std::size_t occurrences(const std::string &text, const std::string &needle) {
+        std::size_t count = 0;
+        for (std::size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) {
+            ++count;
+        }
+        return count;
+    }
+
+    cv::Mat fromFile(const std::string &name) {
+        return cv::imread((gDir / name).string(), cv::IMREAD_UNCHANGED);
+    }
+
+    bool sameValues(const cv::Mat &a, const cv::Mat &b) {
+        return a.size() == b.size() && a.type() == b.type() && cv::norm(a, b, cv::NORM_INF) == 0;
+    }
+
+    cv::Mat alphaOf(const cv::Mat &image) {
+        cv::Mat alpha;
+        cv::extractChannel(image, alpha, 3);
+        return alpha;
+    }
+
+    void testChannels() {
+        const cv::Mat color = picture(720, 528);
+        cv::Mat gray, opaque;
+        cv::cvtColor(color, gray, cv::COLOR_BGR2GRAY);
+        cv::cvtColor(color, opaque, cv::COLOR_BGR2BGRA);
+        cv::Mat partial = opaque.clone();
+        for (int y = 0; y < partial.rows; ++y) {
+            for (int x = 0; x < 200; ++x) partial.at<cv::Vec4b>(y, x)[3] = static_cast<unsigned char>(x);
+        }
+        cv::Mat onePixel = opaque.clone();
+        onePixel.at<cv::Vec4b>(onePixel.rows - 1, onePixel.cols - 1)[3] = 254;
+        cv::imwrite((gDir / "c-rgb.png").string(), color);
+        cv::imwrite((gDir / "c-rgb.jpg").string(), color);
+        cv::imwrite((gDir / "c-gray.png").string(), gray);
+        cv::imwrite((gDir / "c-opaque.png").string(), opaque);
+        cv::imwrite((gDir / "c-partial.png").string(), partial);
+        cv::imwrite((gDir / "c-onepixel.png").string(), onePixel);
+        // A single transparent color (tRNS), which the decoder expands into an alpha channel.
+        cv::Mat keyed = color.clone();
+        cv::rectangle(keyed, cv::Rect(300, 100, 120, 90), cv::Scalar(9, 8, 7), cv::FILLED);
+        std::string keyedBytes = encode(".png", keyed);
+        const std::string body = std::string("tRNS") + std::string{'\0', '\x07', '\0', '\x08', '\0', '\x09'};
+        keyedBytes.insert(8 + 12 + 13, bigEndian32(6) + body + bigEndian32(crc32(body)));
+        writeBytes(gDir / "c-keyed.png", keyedBytes);
+
+        const auto embed = [](const std::string &in, const std::string &out, const std::string &extra = {}) {
+            return rse("embed --in " + in + " --out " + out + " --overwrite --msg-block channels " + extra);
+        };
+        const auto recovers = [](const std::string &name) {
+            return contains(rse("extract --in " + name + " --json").out, "\"decoded_message\": \"channels\"");
+        };
+
+        // A source without alpha is written without one, in every format that could carry one.
+        for (const char *source : {"c-rgb.png", "c-rgb.jpg", "c-gray.png"}) {
+            for (const char *extension : {"png", "bmp", "webp", "jpg"}) {
+                const std::string out = std::string("c-out.") + extension;
+                const Run r = embed(source, out);
+                const std::string label = std::string(source) + " to " + extension;
+                check(r.code == 0 && r.err.empty(), label + ": no warning", r.out + r.err);
+                check(fromFile(out).channels() == 3 && recovers(out), label + ": three channels, recoverable");
+            }
+        }
+
+        // Dropping the channel the CLI added changes no color value: the same colors with an opaque alpha channel give
+        // the same pixels, and that channel is kept because the source had it.
+        check(embed("c-rgb.png", "c-three.png").code == 0 && embed("c-opaque.png", "c-four.png").code == 0,
+              "embed with and without a source alpha channel");
+        const cv::Mat three = fromFile("c-three.png"), four = fromFile("c-four.png");
+        check(three.type() == CV_8UC3 && four.type() == CV_8UC4, "opaque alpha channel of the source is kept");
+        check(four.type() == CV_8UC4 && sameValues(three, threeChannels(four)), "same color values either way");
+        check(four.type() == CV_8UC4 && cv::countNonZero(alphaOf(four) != 255) == 0, "kept alpha stays opaque");
+
+        // Transparency survives wherever the format has it, value for value, and nothing is said.
+        for (const char *source : {"c-partial.png", "c-onepixel.png", "c-keyed.png"}) {
+            const cv::Mat input = fromFile(source);
+            check(input.channels() == 4, std::string(source) + ": decodes with alpha");
+            for (const std::string extension : {"png", "bmp", "webp"}) {
+                const std::string out = "c-keep." + extension;
+                const Run r = embed(source, out);
+                const cv::Mat written = fromFile(out);
+                const std::string label = std::string(source) + " to " + extension;
+                check(r.code == 0 && r.err.empty(), label + ": no warning", r.out + r.err);
+                check(written.channels() == 4 && input.channels() == 4 && sameValues(alphaOf(written), alphaOf(input)),
+                      label + ": alpha preserved");
+            }
+            // JPEG cannot keep it: the command still succeeds, and says so once on standard error.
+            const std::string label = std::string(source) + " to jpg";
+            const Run human = embed(source, "c-flat.jpg");
+            check(human.code == 0 && occurrences(human.err, kOpaqueWarning) == 1 && human.err == kOpaqueWarning,
+                  label + ": one warning", human.err);
+            check(!contains(human.out, "Warning"), label + ": the report is unchanged", human.out);
+            check(fromFile("c-flat.jpg").channels() == 3 && recovers("c-flat.jpg"), label + ": opaque and recoverable");
+            const Run json = embed(source, "c-flat.jpg", "--json");
+            check(json.code == 0 && json.err == kOpaqueWarning, label + " --json: warning on standard error", json.err);
+            check(json.out.rfind("{\n", 0) == 0 && contains(json.out, "\"verified\": true") && !contains(json.out, "Warning"),
+                  label + " --json: standard output is only the report", json.out);
+        }
+        const Run silent = embed("c-opaque.png", "c-flat.jpg");
+        check(silent.code == 0 && silent.err.empty(), "an opaque alpha channel loses nothing in JPEG", silent.err);
+
+        // Nothing is written when verification fails, so there is nothing to warn about.
+        fs::remove(gDir / "c-none.jpg");
+        const Run failed = embed("c-partial.png", "c-none.jpg", "--step 1");
+        check(failed.code == 1 && !contains(failed.err, "transparency") && !fs::exists(gDir / "c-none.jpg"),
+              "no warning without an output", failed.err);
+
+        // Each workflow step that loses transparency warns once.
+        const auto step = [](const std::string &in, const std::string &out) {
+            return "  embed {\n    in: \"" + in + "\"\n    out: \"" + out + "\"\n    msg_block: \"channels\"\n  }\n";
+        };
+        writeBytes(gDir / "c-flow.rsx",
+                   step("c-partial.png", "c-w1.jpg") + step("c-opaque.png", "c-w2.jpg") + step("c-rgb.png", "c-w3.png") +
+                       step("c-partial.png", "c-w4.png") + step("c-onepixel.png", "c-w5.jpg"));
+        const Run flow = rse("run c-flow.rsx");
+        check(flow.code == 0 && occurrences(flow.err, kOpaqueWarning) == 2 && !contains(flow.out, "Warning:"),
+              "workflow warns once per affected step", flow.err);
+        check(fromFile("c-w3.png").channels() == 3 && fromFile("c-w4.png").channels() == 4, "workflow channel counts");
+        check(noTemporaryFiles(gDir), "no temporary files after channel tests");
+    }
+
+    // --- grey-scale transparency ---------------------------------------------------------------------------------------
+
+    std::string pngChunk(const std::string &type, const std::string &data, bool badChecksum = false) {
+        const std::string body = type + data;
+        return bigEndian32(static_cast<std::uint32_t>(data.size())) + body +
+            bigEndian32(crc32(body) ^ (badChecksum ? 1u : 0u));
+    }
+
+    // A zlib stream that stores its data uncompressed, so a PNG of any bit depth can be written here by hand.
+    std::string zlibStored(const std::string &raw) {
+        std::string out{'\x78', '\x01'};
+        for (std::size_t at = 0; at < raw.size() || at == 0; at += 65535) {
+            const std::size_t length = std::min<std::size_t>(65535, raw.size() - at);
+            out += static_cast<char>(at + length >= raw.size() ? 1 : 0);
+            for (const std::size_t value : {length, length ^ 0xffff}) {
+                out += static_cast<char>(value & 0xff);
+                out += static_cast<char>(value >> 8);
+            }
+            out += raw.substr(at, length);
+        }
+        std::uint32_t a = 1, b = 0;
+        for (const unsigned char byte : raw) {
+            a = (a + byte) % 65521;
+            b = (b + a) % 65521;
+        }
+        return out + bigEndian32((b << 16) | a);
+    }
+
+    constexpr int kGreyWidth = 320;
+    constexpr int kGreyHeight = 240;
+
+    // The sample value used as the transparent one, and the value of a plain area of the picture that has it.
+    int greySample(int x, int y, int depth) {
+        const int top = (1 << depth) - 1;
+        if (x < 48) return top / 2;
+        const int noise = (x * 7919 + y * 104729) % 101;
+        const double level = 0.25 + 0.5 * (x + y) / (kGreyWidth + kGreyHeight) + (noise - 50) / 101.0 / top;
+        return std::max(0, std::min(top, static_cast<int>(level * top + 0.5)));
+    }
+
+    std::string greyPng(int depth, const std::string &beforeData = {}, const std::string &afterData = {}) {
+        std::string rows;
+        for (int y = 0; y < kGreyHeight; ++y) {
+            rows += '\0';
+            unsigned accumulator = 0;
+            int bits = 0;
+            for (int x = 0; x < kGreyWidth; ++x) {
+                const int sample = depth == 16 ? 0x1234 + (x % 2) : greySample(x, y, depth);
+                accumulator = (accumulator << depth) | static_cast<unsigned>(sample);
+                for (bits += depth; bits >= 8; bits -= 8) {
+                    rows += static_cast<char>((accumulator >> (bits - 8)) & 0xff);
+                }
+            }
+        }
+        const std::string header = bigEndian32(kGreyWidth) + bigEndian32(kGreyHeight) +
+            std::string{static_cast<char>(depth), '\0', '\0', '\0', '\0'};
+        return std::string("\x89PNG\r\n\x1a\n", 8) + pngChunk("IHDR", header) + beforeData +
+            pngChunk("IDAT", zlibStored(rows)) + afterData + pngChunk("IEND", {});
+    }
+
+    std::string transparentGrey(int value, bool badChecksum = false) {
+        return pngChunk("tRNS", std::string{static_cast<char>(value >> 8), static_cast<char>(value)}, badChecksum);
+    }
+
+    // True when the picture is BGRA with the file's grey samples as colour, scaled to 8 bits, and alpha 0 exactly where
+    // the sample is `key`. Worked out from the samples, not from anything the program decoded.
+    bool matchesGreySamples(const cv::Mat &image, int depth, int key, bool compareColour) {
+        if (image.type() != CV_8UC4 || image.cols != kGreyWidth || image.rows != kGreyHeight) return false;
+        for (int y = 0; y < image.rows; ++y) {
+            for (int x = 0; x < image.cols; ++x) {
+                const int sample = greySample(x, y, depth);
+                const int grey = sample * (255 / ((1 << depth) - 1));
+                const cv::Vec4b pixel = image.at<cv::Vec4b>(y, x);
+                if (pixel[3] != (sample == key ? 0 : 255)) return false;
+                if (compareColour && (pixel[0] != grey || pixel[1] != grey || pixel[2] != grey)) return false;
+            }
+        }
+        return true;
+    }
+
+    std::string jsonValue(const std::string &report, const std::string &field) {
+        const std::size_t at = report.find("\"" + field + "\": ");
+        if (at == std::string::npos) return {};
+        const std::size_t start = at + field.size() + 4;
+        return report.substr(start, report.find_first_of(",\n", start) - start);
+    }
+
+    void testGreyTransparency() {
+        const std::string message = "grey transparency";
+        const auto embed = [&](const std::string &in, const std::string &out, const std::string &extra = {}) {
+            return rse("embed --in " + in + " --out " + out + " --overwrite --msg-block '" + message + "' " + extra);
+        };
+        const auto recovers = [&](const std::string &name) {
+            return contains(rse("extract --in " + name + " --json").out, "\"decoded_message\": \"" + message + "\"");
+        };
+
+        for (const int depth : {1, 2, 4, 8}) {
+            const std::string bits = std::to_string(depth);
+            const int key = ((1 << depth) - 1) / 2;
+            const std::string keyed = "gk" + bits + ".png";
+            const std::string plain = "gp" + bits + ".png";
+            writeBytes(gDir / keyed, greyPng(depth, transparentGrey(key)));
+            writeBytes(gDir / plain, greyPng(depth));
+
+            const auto loaded = cli::loadOrientedImage((gDir / keyed).string());
+            check(loaded.status == cli::ImageLoadStatus::Ok && matchesGreySamples(loaded.image, depth, key, true),
+                  bits + "-bit grey with tRNS: exact colour and alpha");
+            check(cli::loadOrientedImage((gDir / plain).string()).image.type() == CV_8UC1,
+                  bits + "-bit grey without tRNS: one channel");
+
+            // Pure black and white leaves the watermark no room. That picture is refused with or without tRNS.
+            if (depth == 1) {
+                fs::remove(gDir / "gk-out.png");
+                for (const std::string &source : {keyed, plain}) {
+                    const Run r = embed(source, "gk-out.png", "--json");
+                    check(r.code == 1 && contains(r.out, "verification_failed") && !fs::exists(gDir / "gk-out.png"),
+                          "1-bit picture is refused: " + source, r.out + r.err);
+                }
+                continue;
+            }
+
+            const Run without = embed(plain, "gp-out.png", "--json");
+            check(without.code == 0 && without.err.empty() && fromFile("gp-out.png").type() == CV_8UC3,
+                  bits + "-bit without tRNS: three channels, no warning", without.out + without.err);
+            for (const std::string extension : {"png", "bmp", "webp"}) {
+                const std::string out = "gk-out." + extension;
+                const Run r = embed(keyed, out, "--json");
+                const cv::Mat written = fromFile(out);
+                const std::string label = bits + "-bit with tRNS to " + extension;
+                check(r.code == 0 && r.err.empty(), label + ": no warning", r.out + r.err);
+                check(matchesGreySamples(written, depth, key, false), label + ": exact alpha, same size");
+                check(written.type() == CV_8UC4 && sameValues(threeChannels(written), fromFile("gp-out.png")),
+                      label + ": same colour values as without transparency");
+                check(!jsonValue(r.out, "snr").empty() && jsonValue(r.out, "snr") == jsonValue(without.out, "snr"),
+                      label + ": same signal-to-noise figure", r.out);
+                check(recovers(out), label + ": message recovered");
+            }
+            const Run human = embed(keyed, "gk-out.jpg");
+            check(human.code == 0 && human.err == kOpaqueWarning && recovers("gk-out.jpg"),
+                  bits + "-bit with tRNS to jpg: warns once", human.err);
+            const Run json = embed(keyed, "gk-out.jpg", "--json");
+            check(json.code == 0 && json.err == kOpaqueWarning && json.out.rfind("{\n", 0) == 0 &&
+                      !contains(json.out, "Warning"),
+                  bits + "-bit with tRNS to jpg --json: warning on standard error only", json.out + json.err);
+        }
+
+        // Only the low bits of the stored value count, and a value that no pixel has leaves the picture opaque but
+        // still with its alpha channel.
+        writeBytes(gDir / "gk-highbits.png", greyPng(2, transparentGrey(0x0101)));
+        check(matchesGreySamples(cli::loadOrientedImage((gDir / "gk-highbits.png").string()).image, 2, 1, true),
+              "unused high bits of the tRNS value are ignored");
+        check(embed("gk-highbits.png", "gk-highbits-out.png").code == 0 &&
+                  matchesGreySamples(fromFile("gk-highbits-out.png"), 2, 1, false),
+              "unused high bits of the tRNS value are ignored by the program too");
+        writeBytes(gDir / "gk-unused.png", greyPng(8, transparentGrey(3)));
+        const Run unused = embed("gk-unused.png", "gk-unused.jpg");
+        check(unused.code == 0 && unused.err.empty(), "no pixel is transparent: no warning", unused.err);
+        check(embed("gk-unused.png", "gk-unused-out.png").code == 0 &&
+                  matchesGreySamples(fromFile("gk-unused-out.png"), 8, 3, false),
+              "no pixel is transparent: alpha channel kept, all opaque");
+
+        // Recorded orientation turns colour and alpha together.
+        writeBytes(gDir / "gk-turned.png",
+                   withExif(".png", greyPng(8, transparentGrey(127)), 6, kGreyWidth, kGreyHeight, true));
+        const auto upright = cli::loadOrientedImage((gDir / "gk8.png").string());
+        const auto turned = cli::loadOrientedImage((gDir / "gk-turned.png").string());
+        check(turned.orientation == 6 && turned.image.cols == kGreyHeight && turned.image.rows == kGreyWidth &&
+                  turned.image.type() == CV_8UC4 &&
+                  cv::norm(turned.image, cli::applyExifOrientation(upright.image, 6), cv::NORM_INF) == 0,
+              "orientation is applied to colour and alpha alike");
+
+        // In a workflow, a step that loses the transparency warns and one that keeps it does not.
+        writeBytes(gDir / "gk-flow.rsx",
+                   "embed {\n  in: \"gk8.png\"\n  out: \"gk-w1.jpg\"\n  msg_block: \"m\"\n}\n"
+                   "embed {\n  in: \"gk8.png\"\n  out: \"gk-w2.png\"\n  msg_block: \"m\"\n}\n");
+        const Run flow = rse("run gk-flow.rsx --overwrite");
+        check(flow.code == 0 && occurrences(flow.err, kOpaqueWarning) == 1 &&
+                  matchesGreySamples(fromFile("gk-w2.png"), 8, 127, false),
+              "workflow keeps grey transparency and warns where it cannot", flow.err);
+
+        // An animated PNG is read as its first frame.
+        {
+            const std::string still = greyPng(8);
+            const std::size_t data = still.find("IDAT") - 4;
+            const std::size_t end = still.find("IEND") - 4;
+            const auto frame = [&](std::uint32_t sequence) {
+                return pngChunk("fcTL", bigEndian32(sequence) + bigEndian32(kGreyWidth) + bigEndian32(kGreyHeight) +
+                                            std::string(8, '\0') + std::string{'\0', '\1', '\0', '\x0a', '\0', '\0'});
+            };
+            const std::string image = still.substr(data + 8, end - data - 12);
+            writeBytes(gDir / "gk-animated.png",
+                       still.substr(0, data) + pngChunk("acTL", bigEndian32(2) + bigEndian32(0)) +
+                           transparentGrey(127) + frame(0) + still.substr(data, end - data) + frame(1) +
+                           pngChunk("fdAT", bigEndian32(2) + image) + still.substr(end));
+            check(matchesGreySamples(cli::loadOrientedImage((gDir / "gk-animated.png").string()).image, 8, 127, true),
+                  "animated grey PNG: first frame keeps its transparency");
+        }
+
+        // A chunk the decoder ignores claims nothing; the first usable one counts.
+        const std::vector<std::pair<std::string, std::string>> ignored = {
+            {"wrong checksum", greyPng(8, transparentGrey(127, true))},
+            {"one byte long", greyPng(8, pngChunk("tRNS", std::string(1, '\x7f')))},
+            {"six bytes long", greyPng(8, pngChunk("tRNS", std::string{'\0', '\x7f', '\0', '\x7f', '\0', '\x7f'}))},
+            {"empty", greyPng(8, pngChunk("tRNS", {}))},
+            {"after the image data", greyPng(8, {}, transparentGrey(127))},
+        };
+        for (const auto &[what, bytes] : ignored) {
+            writeBytes(gDir / "gk-bad.png", bytes);
+            const Run r = embed("gk-bad.png", "gk-bad-out.jpg");
+            // The PNG library may note the chunk on standard error; the CLI claims no transparency.
+            check(r.code == 0 && !contains(r.err, "transparency") &&
+                      cli::loadOrientedImage((gDir / "gk-bad.png").string()).image.type() == CV_8UC1,
+                  "invalid tRNS is ignored: " + what, r.out + r.err);
+        }
+        writeBytes(gDir / "gk-twice.png", greyPng(8, transparentGrey(127) + transparentGrey(3)));
+        check(matchesGreySamples(cli::loadOrientedImage((gDir / "gk-twice.png").string()).image, 8, 127, true),
+              "the first tRNS chunk counts");
+        writeBytes(gDir / "gk-second.png", greyPng(8, transparentGrey(3, true) + transparentGrey(127)));
+        check(matchesGreySamples(cli::loadOrientedImage((gDir / "gk-second.png").string()).image, 8, 127, true),
+              "a valid tRNS chunk after a damaged one counts");
+
+        // Cut off inside the chunk, or a length that runs past the end of the file: refused, nothing written.
+        const std::string whole = greyPng(8, transparentGrey(127));
+        const std::size_t at = whole.find("tRNS");
+        std::string huge = whole;
+        huge.replace(at - 4, 4, bigEndian32(0x7fffffff));
+        for (const std::string &bytes : {whole.substr(0, at + 5), huge}) {
+            writeBytes(gDir / "gk-cut.png", bytes);
+            fs::remove(gDir / "gk-cut-out.png");
+            const Run r = embed("gk-cut.png", "gk-cut-out.png", "--json");
+            check(r.code == 1 && contains(r.out, "invalid_image") && !fs::exists(gDir / "gk-cut-out.png"),
+                  "truncated or overlong tRNS is refused", r.out + r.err);
+        }
+
+        // 16-bit pictures are not accepted at all, so samples that differ only in the low byte are never merged.
+        writeBytes(gDir / "gk16.png", greyPng(16, transparentGrey(0x1234)));
+        fs::remove(gDir / "gk16-out.png");
+        const Run deep = embed("gk16.png", "gk16-out.png", "--json");
+        check(deep.code == 1 && contains(deep.out, "invalid_image") && !fs::exists(gDir / "gk16-out.png"),
+              "16-bit grey with tRNS is refused", deep.out + deep.err);
+        check(cli::loadOrientedImage((gDir / "gk16.png").string()).image.depth() == CV_16U, "16-bit stays 16-bit");
+        check(noTemporaryFiles(gDir), "no temporary files after grey transparency tests");
+    }
+
+    // --- colour under transparent pixels -------------------------------------------------------------------------------
+
+    void testHiddenColour() {
+        cv::Mat image;
+        cv::cvtColor(picture(720, 528), image, cv::COLOR_BGR2BGRA);
+        cv::Mat half = image(cv::Rect(360, 0, 360, 528));
+        for (int y = 0; y < half.rows; ++y) {
+            for (int x = 0; x < half.cols; ++x) half.at<cv::Vec4b>(y, x)[3] = 0;
+        }
+        cv::imwrite((gDir / "hid-source.png").string(), image);
+        const Run png = rse("embed --in hid-source.png --out hid-out.png --overwrite --msg-block hidden --json");
+        const Run webp = rse("embed --in hid-source.png --out hid-out.webp --overwrite --msg-block hidden --json");
+        check(png.code == 0 && webp.code == 0 && webp.err.empty(), "transparent area: PNG and WebP are written",
+              webp.out + webp.err);
+        const cv::Mat a = fromFile("hid-out.png"), b = fromFile("hid-out.webp");
+        check(a.type() == CV_8UC4 && b.type() == CV_8UC4 && sameValues(a, b),
+              "WebP keeps every value of the PNG output, under transparent pixels too");
+        check(contains(rse("extract --in hid-out.webp --json").out, "\"decoded_message\": \"hidden\""),
+              "WebP with a transparent area: message recovered");
+    }
+
     // --- orientation ---------------------------------------------------------------------------------------------------
 
     void testOrientation() {
@@ -637,9 +1031,60 @@ namespace {
             check(r.code == 1 && contains(r.out, "\"status\": \"FAIL\"") && contains(r.out, "error_code"),
                   std::string("unwritable destination ") + bad, r.out + r.err);
         }
-        writeBytes(dir / "existing.ppm", "old ppm");
-        const Run ppm = rse("embed --in files/src.png --out files/existing.ppm --overwrite --msg-block x");
-        check(ppm.code == 1 && readBytes(dir / "existing.ppm") == "old ppm", "encoder failure keeps the old file", ppm.err);
+        // PPM, PNM and PAM are not output formats, however the name is spelled; the image library would accept all of
+        // these. Nothing is processed, created or replaced.
+        cv::Mat withAlpha;
+        cv::cvtColor(cv::imread((dir / "src.png").string()), withAlpha, cv::COLOR_BGR2BGRA);
+        cv::imwrite((dir / "src-alpha.png").string(), withAlpha);
+        for (const char *name : {"out.ppm", "out.pnm", "out.pam", "out.PPM", "out.Pnm", "out.PAM", "out.ppm~", "out.pam-1",
+                                 "out.pgm", "out.pbm", "out.PGM", "out.tif", "out.gif", "out.pxm"}) {
+            const std::string refusal = std::string("annot write files/") + name +
+                ": unsupported output format. Supported formats: PNG, JPEG, WebP and BMP.";
+            for (const char *source : {"files/src.png", "files/src-alpha.png"}) {
+                const std::string label = std::string(name) + " from " + source;
+                const std::string command = std::string("embed --in ") + source + " --out files/" + name + " --msg-block x";
+                const Run fresh = rse(command + " --json");
+                check(fresh.code == 1 && fresh.err.empty() && contains(fresh.out, "\"status\": \"FAIL\"") &&
+                          contains(fresh.out, "\"error_code\": \"unsupported_output_format\"") && contains(fresh.out, refusal),
+                      label + ": refused in JSON", fresh.out + fresh.err);
+                check(!fs::exists(dir / name), label + ": nothing created");
+                writeBytes(dir / name, "old contents");
+                const Run human = rse(command + " --overwrite");
+                check(human.code == 1 && human.out.empty() && contains(human.err, refusal),
+                      label + ": refused with a diagnostic", human.out + human.err);
+                check(readBytes(dir / name) == "old contents", label + ": existing file untouched");
+                fs::remove(dir / name);
+            }
+        }
+
+        // Reading is unaffected, and the formats that could be written before still can.
+        cv::imwrite((dir / "input.ppm").string(), cv::imread((dir / "src.png").string()));
+        check(rse("embed --in files/input.ppm --out files/from-ppm.png --msg-block x").code == 0, "a PPM file is still read");
+        for (const char *name : {"w.png", "w.apng", "w.jpg", "w.jpeg", "w.jpe", "w.webp", "w.bmp", "w.dib", "w.PNG", "w.JPeG"}) {
+            const Run r = rse(std::string("embed --in files/src.png --out files/") + name + " --overwrite --msg-block x");
+            check(r.code == 0, std::string("still written: ") + name, r.out + r.err);
+        }
+
+        // A supported encoder that refuses the picture, after the watermark has been made: WebP holds at most 16383
+        // pixels a side and JPEG 65500.
+        cv::imwrite((dir / "wide-webp.png").string(), picture(16400, 64));
+        cv::imwrite((dir / "wide-jpg.png").string(), picture(65504, 16));
+        for (const auto &[source, extension] : {std::pair<std::string, std::string>{"wide-webp.png", ".webp"},
+                                                std::pair<std::string, std::string>{"wide-jpg.png", ".jpg"}}) {
+            const std::string out = "kept" + extension;
+            const std::string command = "embed --in files/" + source + " --out files/" + out + " --overwrite --msg-block x";
+            writeBytes(dir / out, "previous contents");
+            const Run human = rse(command);
+            check(human.code == 1 && contains(human.err, "could not be encoded as " + extension) && human.out.empty() &&
+                      !contains(human.err, "unsupported"),
+                  extension + " encoder failure is reported", human.out + human.err);
+            const Run json = rse(command + " --json");
+            check(json.code == 1 && contains(json.out, "\"status\": \"FAIL\"") &&
+                      contains(json.out, "\"error_code\": \"output_encoding_failed\"") &&
+                      contains(json.out, "could not be encoded as " + extension) && !contains(json.out, "\"verified\""),
+                  extension + " encoder failure in JSON", json.out + json.err);
+            check(readBytes(dir / out) == "previous contents", extension + " encoder failure keeps the old file");
+        }
 
         // A write that fails part way (file-size limit, standing in for a full disk).
         writeBytes(dir / "full.png", "previous");
@@ -712,9 +1157,9 @@ namespace {
         cv::imwrite((dir / "b.png").string(), picture(720, 960));
         const std::string a = readBytes(dir / "a.png");
 
-        const auto script = [&](const std::string &body) {
+        const auto script = [&](const std::string &body, const std::string &flags = {}) {
             writeBytes(dir / "w.rsx", body);
-            return rse("run flow/w.rsx");
+            return rse("run flow/w.rsx " + flags);
         };
         const auto step = [](const std::string &in, const std::string &out, const std::string &extra) {
             return "  embed {\n    in: \"" + in + "\"\n    out: \"" + out + "\"\n    msg_block: \"m\"\n" + extra + "  }\n";
@@ -730,6 +1175,54 @@ namespace {
               twice.err);
         const Run source = script(step("flow/a.png", "flow/c.png", "") + step("flow/b.png", "flow/a.png", ""));
         check(source.code != 0 && readBytes(dir / "a.png") == a, "later step cannot replace an earlier source", source.err);
+        writeBytes(dir / "old.ppm", "old ppm");
+        const Run netpbm = script(step("flow/a.png", "flow/before.png", "") +
+                                  step("flow/a.png", "flow/old.ppm", "    overwrite: true\n") +
+                                  step("flow/a.png", "flow/after.png", ""));
+        check(netpbm.code == 1 && contains(netpbm.err, "annot write flow/old.ppm: unsupported output format") &&
+                  readBytes(dir / "old.ppm") == "old ppm" && fs::exists(dir / "before.png") && !fs::exists(dir / "after.png"),
+              "workflow step refuses PPM output and stops there", netpbm.out + netpbm.err);
+        // A dry run rejects the same names as a real run, goes on to check the other steps, and writes nothing.
+        {
+            fs::remove(dir / "before.png");
+            writeBytes(dir / "old.ppm", "old ppm");
+            // The input does not exist: a dry run judges the name without reading any picture.
+            const Run dry = script(step("flow/missing.png", "flow/before.png", "") +
+                                       step("flow/a.png", "flow/old.ppm", "    overwrite: true\n") +
+                                       step("flow/a.png", "flow/after.png", "") +
+                                       step("flow/a.png", "flow/late.gif", ""),
+                                   "--dry-run");
+            check(dry.code == 1 && contains(dry.err, "step 2 (") &&
+                      contains(dry.err, "cannot write flow/old.ppm: unsupported output format. Supported formats:") &&
+                      contains(dry.err, "step 4 (") && contains(dry.err, "cannot write flow/late.gif:") &&
+                      !contains(dry.err, "flow/before.png") && !contains(dry.err, "flow/after.png"),
+                  "dry run reports every unsupported step", dry.out + dry.err);
+            check(contains(dry.out, "Failures            : 2") && contains(dry.out, "Executed steps      : 0"),
+                  "dry run counts them and executes nothing", dry.out);
+            check(readBytes(dir / "old.ppm") == "old ppm" && !fs::exists(dir / "before.png") &&
+                      !fs::exists(dir / "after.png") && !fs::exists(dir / "late.gif"),
+                  "dry run leaves every file as it was");
+
+            const Run good = script(step("flow/a.png", "flow/one.webp", "") + step("flow/a.png", "flow/two.BMP", ""),
+                                    "--dry-run");
+            check(good.code == 0 && good.err.empty() && !contains(good.out, "not checked") &&
+                      !fs::exists(dir / "one.webp"),
+                  "dry run accepts supported names", good.out + good.err);
+
+            // Names bound by a glob loop are resolved and checked; steps that are not planned are counted.
+            const Run loop = script("for item in glob(\"flow/a.png\") {\n  embed {\n    in: item\n    out: \"flow/x.pam\"\n"
+                                    "    msg_block: \"m\"\n  }\n}\n",
+                                    "--dry-run");
+            check(loop.code == 1 && contains(loop.err, "cannot write flow/x.pam:"), "dry run checks loop steps",
+                  loop.out + loop.err);
+            const Run unplanned = script("for item in glob(\"flow/none-*.png\") {\n  embed {\n    in: item\n"
+                                         "    out: \"flow/y.ppm\"\n    msg_block: \"m\"\n  }\n}\n"
+                                         "if exists(\"flow/none.png\") {\n" + step("flow/a.png", "flow/z.ppm", "") + "}\n",
+                                         "--dry-run");
+            check(unplanned.code == 0 && contains(unplanned.out, "Formats not checked : 2 embed step(s)"),
+                  "dry run says which steps it did not check", unplanned.out + unplanned.err);
+        }
+
         const Run own = script(step("flow/a.png", "flow/w.rsx", ""));
         check(own.code != 0 && contains(readBytes(dir / "w.rsx"), "msg_block"), "script is not overwritten", own.err);
         const Run chain = script(step("flow/a.png", "flow/x.png", "") +
@@ -765,6 +1258,9 @@ int main(int argc, char **argv) {
 
     testSignalToNoise();
     testVerification();
+    testChannels();
+    testGreyTransparency();
+    testHiddenColour();
     testOrientation();
     testPresentationFormats();
     testTerminalSafety();
