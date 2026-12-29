@@ -64,11 +64,20 @@ code rather than on the text of `error`.
 
 `unsupported_output_format` means that `--out` does not name a format `embed` writes. `output_encoding_failed` means that the format is supported but its encoder could not encode this picture, for example because a side is longer than the format allows. Earlier source versions reported the second case as `unsupported_output_format`, so a script that matched that code for both needs both now. A failure for lack of memory is `out_of_memory`.
 
+An image over `--max-pixels`, `--max-width` or `--max-height` is reported as `limit_exceeded` from its header, before it is decoded. A file that is over a limit and also damaged further on therefore gives `limit_exceeded`, where earlier source versions gave `invalid_image`.
+
 The [quick start](quickstart.md#behaviour-you-can-rely-on) lists all the codes.
 `info --message` is not a failure when the message does not fit: it succeeds and reports `"fits": false`.
 
-For an incomplete JPEG, `info --json` still gives the capacity that the image's dimensions would allow, together with
-`"input_incomplete": true` and `"embeddable": false`, and `fits` is `false`: `embed` refuses such a file.
+`info` also describes images that `embed` refuses: an incomplete JPEG, and an image with 16-bit samples or two
+channels. On screen it says that the image is not suitable and shows no capacity. With `--json` it still gives capacity
+figures, and for such an image they are theoretical: what its dimensions would allow, not something it can be given.
+`"embeddable"` is `false`, `fits` is `false`, and `"input_incomplete": true` or `"input_unsupported": true` gives the reason. For an image that `embed` accepts, none
+of these three fields is present. In Mosaic reports, `supported` refers to the dimensions only. A grey-scale PNG with an
+alpha channel is accepted.
+
+`embed` reports a 16-bit or two-channel image as `invalid_image`, also when the message would be too long for its
+dimensions. Earlier source versions reported that combination as `insufficient_capacity`.
 
 After a successful Classic `extract` or `verify`, `overhead_bits` and `effective_payload_bits` describe the recovered
 packet, as `embed` reports them. They are `0` when nothing was recovered.

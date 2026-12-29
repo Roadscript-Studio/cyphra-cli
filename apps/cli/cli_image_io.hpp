@@ -1,8 +1,9 @@
 #pragma once
 
+#include "cli_image_inspect.hpp"
+
 #include <opencv2/core.hpp>
 
-#include <optional>
 #include <string>
 
 // The one way the CLI reads pictures, and the one rule for which names it writes pictures to.
@@ -17,6 +18,7 @@ namespace roadscript::cli {
         NotAFile,
         Undecodable,
         OutOfMemory,
+        Inconsistent, // the decoded picture is not the one whose header was read
     };
 
     struct LoadedImage {
@@ -25,20 +27,11 @@ namespace roadscript::cli {
         int orientation = 1;    // the EXIF value that was applied (1..8)
     };
 
+    // Decodes the picture whose header `inspected` describes. A file that has changed since, or that decodes to another
+    // size than its header gives, is Inconsistent: what was decided from the header does not apply to it.
+    LoadedImage loadOrientedImage(const ImageInspection &inspected);
+
     LoadedImage loadOrientedImage(const std::string &path);
-
-    // What a PNG file declares about itself, read from its chunks without decoding any pixels.
-    struct PngHeader {
-        int bitDepth = 0;
-        int colorType = 0; // 0 grey, 2 colour, 3 palette, 4 grey with alpha, 6 colour with alpha
-        // Grey-scale only: the sample value, at the file's bit depth, that its tRNS chunk makes fully transparent. A
-        // tRNS chunk that is invalid (wrong length, bad checksum, after the image data) is not reported; the decoder
-        // ignores such a chunk too.
-        std::optional<int> transparentGrey;
-    };
-
-    // Nothing for a file that does not start as a PNG does.
-    std::optional<PngHeader> readPngHeader(const std::string &path);
 
     // True when `embed` can write a picture under this name: PNG (.png, .apng), JPEG (.jpg, .jpeg, .jpe), WebP (.webp)
     // or BMP (.bmp, .dib), in any case. Only the name is looked at. It does not promise that a particular picture can be

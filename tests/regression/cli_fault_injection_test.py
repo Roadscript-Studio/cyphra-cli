@@ -214,12 +214,33 @@ def main():
         for extension in ("webp", "jpg"):
             subprocess.run([binary, "embed", "--in", "square.png", "--out", f"made.{extension}", "--message", "codec"],
                            cwd=work, check=True, capture_output=True)
+        # A BMP with the old OS/2 header, which the CLI reads by way of a second header in memory.
+        os2 = work / "os2.bmp"
+        rows = bytes((x * 7 + y * 3) % 256 for y in range(480) for x in range(640 * 3))
+        os2.write_bytes(b"BM" + (26 + len(rows)).to_bytes(4, "little") + bytes(4) + (26).to_bytes(4, "little")
+                        + (12).to_bytes(4, "little") + (640).to_bytes(2, "little") + (480).to_bytes(2, "little")
+                        + (1).to_bytes(2, "little") + (24).to_bytes(2, "little") + rows)
+
+        # 32-bit BMPs with colour masks behind a 40-byte header, whose colours the CLI puts in order after decoding.
+        def masked_bmp(path, width, height, masks):
+            body = bytes((x * 7 + y * 3) % 256 for y in range(height) for x in range(width * 4))
+            head = b"".join(v.to_bytes(4, "little") for v in (40, width, height, 1 | 32 << 16, 3, len(body), 0, 0, 0, 0))
+            path.write_bytes(b"BM" + b"".join(v.to_bytes(4, "little") for v in (66 + len(body), 0, 66)) + head
+                             + b"".join(m.to_bytes(4, "little") for m in masks) + body)
+
+        masked = work / "masked.bmp"
+        masked_bmp(masked, 640, 480, (0x000000FF, 0x0000FF00, 0x00FF0000))
+
         for name, arguments in {
             "embed grey transparency": ["embed", "--in", str(grey), "--out", "kept.png", "--overwrite", "--message", "m"],
             "embed to webp": ["embed", "--in", str(grey), "--out", "kept.webp", "--overwrite", "--message", "m"],
             "embed to jpg": ["embed", "--in", "square.png", "--out", "kept.jpg", "--overwrite", "--message", "m"],
             "extract webp": ["extract", "--in", "made.webp"],
             "extract jpg": ["extract", "--in", "made.jpg"],
+            "embed OS/2 BMP": ["embed", "--in", str(os2), "--out", "kept.png", "--overwrite", "--message", "m"],
+            "info OS/2 BMP": ["info", "--in", str(os2)],
+            "embed masked BMP": ["embed", "--in", str(masked), "--out", "kept.png", "--overwrite", "--message", "m"],
+            "info masked BMP": ["info", "--in", str(masked)],
         }.items():
             kept = work / arguments[arguments.index("--out") + 1] if "--out" in arguments else None
             report = work / "count.txt"
@@ -234,6 +255,65 @@ def main():
                     wrong.append((n, r.returncode, r.stdout[-200:]))
             check(total > 0 and not wrong, f"{name}: every failed allocation is reported as out of memory", str(wrong[:3]))
             check(not leftovers(), f"{name}: sweep leaves no temporary files")
+
+        # A file refused from its header never reaches the decoder: not one large buffer is asked for. The same file
+        # within the limit does ask for them, so the count can tell the two apart.
+        big = work / "big.png"
+        deep = work / "deep.png"
+        for path, depth, sample in ((big, 8, 3), (deep, 16, 6)):
+            packer = zlib.compressobj(1)
+            row = bytes(1 + 2000 * sample)
+            body = b"".join(packer.compress(row) for _ in range(1500)) + packer.flush()
+            path.write_bytes(b"\x89PNG\r\n\x1a\n"
+                             + png_chunk(b"IHDR", (2000).to_bytes(4, "big") + (1500).to_bytes(4, "big")
+                                         + bytes((depth, 2, 0, 0, 0)))
+                             + png_chunk(b"IDAT", body) + png_chunk(b"IEND", b""))
+
+        def large_allocations(arguments):
+            report = work / "count.txt"
+            r = run(arguments, "count", report)
+            return int(report.read_text()), r.stdout
+
+        outputs = ["--out", "refused.png", "--message", "m"]
+        for command in ("info", "embed", "extract", "verify"):
+            arguments = [command, "--in", str(big), "--json", *(outputs if command == "embed" else [])]
+            count, said = large_allocations([*arguments, "--max-pixels", "1000000"])
+            check(count == 0 and b'"limit_exceeded"' in said, f"{command}: refused before any large buffer",
+                  f"{count} {said[-300:]}")
+            check(not (work / "refused.png").exists(), f"{command}: a refused file leaves no output")
+            count, said = large_allocations([*arguments, "--max-pixels", "3000000"])
+            check(count > 0 and b'"limit_exceeded"' not in said, f"{command}: decoded within the limit",
+                  f"{count} {said[-300:]}")
+            (work / "refused.png").unlink(missing_ok=True)  # the accepted embed wrote it
+        for name, arguments in {
+            "embed": ["embed", *outputs], "keyed embed": ["embed", *outputs, "--key", "k"],
+            "mosaic embed": ["embed", *outputs, "--protocol", "mosaic"], "extract": ["extract"], "verify": ["verify"],
+        }.items():
+            count, said = large_allocations([*arguments, "--in", str(deep), "--json"])
+            # Nothing that grows with the picture: neither its pixels nor the Engine's table of block positions.
+            check(count == 0 and b'"invalid_image"' in said, f"{name}: 16-bit refused without a large buffer",
+                  f"{count} {said[-300:]}")
+        check(not (work / "refused.png").exists(), "16-bit refusals write nothing")
+
+        # Masks that cannot be followed are refused from the header. The same file with usable ones is decoded.
+        unusable, usable = work / "unusable.bmp", work / "usable.bmp"
+        masked_bmp(unusable, 2000, 1500, (0x00FF0000, 0x00FF0000, 0x000000FF))
+        masked_bmp(usable, 2000, 1500, (0x00FF0000, 0x0000FF00, 0x000000FF))
+        for command in ("info", "embed", "extract", "verify"):
+            arguments = [command, "--json", *(outputs if command == "embed" else [])]
+            count, said = large_allocations([*arguments, "--in", str(unusable)])
+            check(count == 0 and b'"invalid_image"' in said, f"{command}: unusable masks, no large buffer",
+                  f"{count} {said[-300:]}")
+            count, said = large_allocations([*arguments, "--in", str(usable)])
+            check(count > 0, f"{command}: usable masks are decoded", f"{count} {said[-300:]}")
+            (work / "refused.png").unlink(missing_ok=True)
+
+        # `info` decodes such a picture to describe it. Only the JSON report gives figures worked out from its size.
+        arguments = ["info", "--in", str(deep), "--message", "m"]
+        on_screen, said = large_allocations(arguments)
+        as_json, _ = large_allocations([*arguments, "--json"])
+        check(b"not suitable" in said and 0 < on_screen < as_json,
+              "info: no capacity worked out for a report that gives none", f"{on_screen} {as_json}")
 
         sweeps = {
             "embed": replacing,

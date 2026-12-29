@@ -67,7 +67,7 @@ rse info --in examples/sample.jpg
 rse info --in examples/sample.jpg --message "will this fit?"
 ```
 
-The capacity shown is the longest message the image can hold, in bytes of UTF-8. The watermark adds 7 bytes of its own, which the figure already allows for. A 1600 × 1200 image holds 930 bytes. With `--message`, `info` also shows how much of the encoded capacity, overhead included, the message would use.
+The capacity shown is the longest message the image can hold, in bytes of UTF-8. The watermark adds 7 bytes of its own, which the figure already allows for. A 1600 × 1200 image holds 930 bytes. With `--message`, `info` also shows how much of the encoded capacity, overhead included, the message would use. For an image that `embed` does not accept, such as a 16-bit one, `info` says that it is not suitable and shows no capacity.
 
 ### Use a key
 
@@ -98,7 +98,7 @@ rse run examples/classic_roundtrip.rsx
 rse run examples/batch_info.rsx
 ```
 
-`--dry-run` lists the steps without running them, and checks that each planned `embed` step names a supported output format; it exits with status 1 if one does not. It reads no pictures, so it does not tell whether a picture can be encoded or its message recovered. Conditions and `glob(...)` are judged against the files that exist at that moment, and the summary says when `embed` steps were therefore not checked.
+`--dry-run` lists the steps without running them, and checks that each planned `embed` step names a supported output format; it exits with status 1 if one does not. It reads no pictures, so it does not tell whether a picture can be encoded or its message recovered. Conditions and `glob(...)` are judged against the files that exist at that moment, and the summary says when `embed` steps were therefore not checked. Size limits are applied to each source just before it is decoded, when the workflow runs; a dry run does not check them.
 
 Running a workflow again refuses to replace the files it wrote before. Authorise that with `rse run <file> --overwrite`, or with `overwrite: true` on a step.
 
@@ -116,6 +116,8 @@ Things to know about images:
 
 * An alpha channel is kept, not added. A PNG, BMP or WebP made from an input without one has three colour channels (a grey-scale input is written in colour). An input has an alpha channel when it stores one, or when it marks a colour or grey value as transparent. PNG and BMP then keep it, opaque or not; `.webp` keeps it only when some pixel is not fully opaque.
 * A grey-scale PNG that marks one grey value as transparent keeps that transparency. The output stores it as an alpha channel.
+* A BMP with the old 12-byte OS/2 header keeps its colours. Earlier source versions read every such file as grey-scale.
+* A 32-bit BMP that describes its colours with masks is read by those masks. With a 40- or 52-byte header, red, green and blue must each take one whole byte, in any order; other such layouts are refused as unreadable, and the remaining byte is not transparency. Earlier source versions ignored these masks, which could exchange colours, and read the remaining byte as alpha, which could make a picture fully transparent.
 * If the input has transparent or partly transparent pixels and the output format cannot keep them (`.jpg`), `embed` still succeeds, and warns on standard error, also with `--json`. The output is opaque.
 * `.webp` output keeps the colour under fully transparent pixels, which the watermark needs, so a picture with a large transparent area gives a larger file than tools that discard that colour.
 * A format's own limits still apply: a side longer than 16383 pixels does not fit in `.webp`, or longer than 65500 in `.jpg`. `embed` then fails with `output_encoding_failed` and writes nothing; use `.png`.
@@ -125,6 +127,9 @@ Things to know about images:
 * No file is replaced unless you say so with `--overwrite`. Even then, the input image and the key file are never replaced, and `--debug-json` and `--debug-svg` never replace an image.
 * A JPEG that ends before its end-of-image marker (a partial download, say) is refused by `embed`; `extract` and `info` read it and warn. Damage inside a file that is otherwise complete cannot be detected, and a successful check of the watermark says nothing about the rest of the picture.
 * Capacity grows with the image size. Very small images may be too small to hold a message.
+* `--max-pixels`, `--max-width` and `--max-height` are checked against the size given in the file's header, before the picture is decoded, so an image over a limit is refused without the memory it would take to open it. The decoded picture is checked again. With a limit set, a file whose header gives no usable size is not decoded.
+* `embed`, `extract` and `verify` also refuse 16-bit images from the header, without opening the picture. `info` does open it, to make sure that it can be read.
+* A header says nothing about the rest of a file. A picture that passes these checks can still fail to decode, to be written, or to yield a message; one that is damaged and also over a limit is reported as over the limit. A file that changes while it is being read is refused.
 
 ## Large images
 
@@ -149,7 +154,7 @@ The experimental Mosaic protocol needs considerably more:
 | 12 MP (4000 × 3000) | about 0.9 s | about 0.85 GB | about 0.3 s | about 0.5 GB |
 | 24 MP (6000 × 4000) | about 2 s | about 1.7 GB | about 0.5 s | about 1.0 GB |
 
-The sizes listed are the sizes measured, not limits. Memory use is roughly proportional to the pixel count, and a workflow over images of different sizes can peak somewhat higher than its largest step (about a third higher in one test). If your computer has too little memory the operation fails; use `--max-pixels`, `--max-width` and `--max-height` to set limits you are comfortable with.
+The sizes listed are the sizes measured, not limits. Memory use is roughly proportional to the pixel count, and a workflow over images of different sizes can peak somewhat higher than its largest step (about a third higher in one test). If your computer has too little memory the operation fails; use `--max-pixels`, `--max-width` and `--max-height` to set limits you are comfortable with. A picture over a limit is refused before it is decoded.
 
 ## Behaviour you can rely on
 

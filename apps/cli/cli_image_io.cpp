@@ -7,159 +7,15 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string_view>
 #include <vector>
 
 namespace roadscript::cli {
     namespace {
         namespace fs = std::filesystem;
-
-        constexpr std::size_t kMaxExifBytes = 1u << 20;
-
-        std::uint32_t be32(const unsigned char *p) {
-            return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | p[3];
-        }
-
-        std::uint32_t le32(const unsigned char *p) {
-            return (std::uint32_t(p[3]) << 24) | (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[1]) << 8) | p[0];
-        }
-
-        bool readAt(std::ifstream &in, std::uint64_t offset, unsigned char *out, std::size_t length) {
-            in.clear();
-            in.seekg(static_cast<std::streamoff>(offset));
-            in.read(reinterpret_cast<char *>(out), static_cast<std::streamsize>(length));
-            return static_cast<std::size_t>(in.gcount()) == length;
-        }
-
-        // Orientation from a TIFF structure (the body of an EXIF block), with every offset bounds-checked.
-        int orientationFromTiff(const unsigned char *data, std::size_t size) {
-            if (size < 8) {
-                return 1;
-            }
-            const bool little = data[0] == 'I' && data[1] == 'I';
-            if (!little && !(data[0] == 'M' && data[1] == 'M')) {
-                return 1;
-            }
-            const auto u16 = [&](std::size_t at) -> std::uint32_t {
-                return little ? data[at] | (data[at + 1] << 8) : (data[at] << 8) | data[at + 1];
-            };
-            const auto u32 = [&](std::size_t at) { return little ? le32(data + at) : be32(data + at); };
-            if (u16(2) != 42) {
-                return 1;
-            }
-            const std::size_t ifd = u32(4);
-            if (ifd > size - 2) {
-                return 1;
-            }
-            const std::size_t count = u16(ifd);
-            for (std::size_t i = 0; i < count; ++i) {
-                const std::size_t entry = ifd + 2 + i * 12;
-                if (entry + 12 > size) {
-                    break;
-                }
-                if (u16(entry) == 0x0112) {
-                    const std::uint32_t type = u16(entry + 2);
-                    const std::uint32_t value = type == 4 ? u32(entry + 8) : u16(entry + 8);
-                    return (type == 3 || type == 4) && value >= 1 && value <= 8 ? static_cast<int>(value) : 1;
-                }
-            }
-            return 1;
-        }
-
-        // An EXIF block may or may not begin with the "Exif\0\0" marker used inside JPEG files.
-        int orientationFromExifBlock(const std::vector<unsigned char> &block) {
-            const bool marked = block.size() >= 6 && std::memcmp(block.data(), "Exif\0\0", 6) == 0;
-            const std::size_t skip = marked ? 6 : 0;
-            return orientationFromTiff(block.data() + skip, block.size() - skip);
-        }
-
-        int orientationFromJpeg(std::ifstream &in) {
-            std::uint64_t at = 2;
-            std::array<unsigned char, 4> h{};
-            for (int segments = 0; segments < 1024 && readAt(in, at, h.data(), 2); ++segments) {
-                if (h[0] != 0xff) {
-                    return 1;
-                }
-                const unsigned char marker = h[1];
-                if (marker == 0xff) {
-                    ++at;
-                    continue;
-                }
-                if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
-                    at += 2;
-                    continue;
-                }
-                if (marker == 0xd9 || marker == 0xda || !readAt(in, at + 2, h.data() + 2, 2)) {
-                    return 1;
-                }
-                const std::size_t length = (std::size_t(h[2]) << 8) | h[3];
-                if (length < 2) {
-                    return 1;
-                }
-                if (marker == 0xe1 && length >= 8) {
-                    std::vector<unsigned char> block(length - 2);
-                    if (!readAt(in, at + 4, block.data(), block.size())) {
-                        return 1;
-                    }
-                    if (std::memcmp(block.data(), "Exif\0\0", 6) == 0) {
-                        return orientationFromExifBlock(block);
-                    }
-                }
-                at += 2 + length;
-            }
-            return 1;
-        }
-
-        int orientationFromPng(std::ifstream &in) {
-            std::uint64_t at = 8;
-            std::array<unsigned char, 8> h{};
-            for (int chunks = 0; chunks < 100000 && readAt(in, at, h.data(), h.size()); ++chunks) {
-                const std::size_t length = be32(h.data());
-                if (std::memcmp(h.data() + 4, "eXIf", 4) == 0) {
-                    if (length > kMaxExifBytes) {
-                        return 1;
-                    }
-                    std::vector<unsigned char> block(length);
-                    return readAt(in, at + 8, block.data(), block.size()) ? orientationFromExifBlock(block) : 1;
-                }
-                if (std::memcmp(h.data() + 4, "IEND", 4) == 0) {
-                    return 1;
-                }
-                at += 12 + static_cast<std::uint64_t>(length);
-            }
-            return 1;
-        }
-
-        int orientationFromWebp(std::ifstream &in) {
-            std::uint64_t at = 12;
-            std::array<unsigned char, 8> h{};
-            for (int chunks = 0; chunks < 100000 && readAt(in, at, h.data(), h.size()); ++chunks) {
-                const std::size_t length = le32(h.data() + 4);
-                if (std::memcmp(h.data(), "EXIF", 4) == 0) {
-                    if (length > kMaxExifBytes) {
-                        return 1;
-                    }
-                    std::vector<unsigned char> block(length);
-                    return readAt(in, at + 8, block.data(), block.size()) ? orientationFromExifBlock(block) : 1;
-                }
-                at += 8 + static_cast<std::uint64_t>(length) + (length & 1);
-            }
-            return 1;
-        }
-        // The checksum PNG puts after each chunk, over its type and data.
-        std::uint32_t pngChecksum(const unsigned char *data, std::size_t size) {
-            std::uint32_t crc = 0xffffffffu;
-            for (std::size_t i = 0; i < size; ++i) {
-                crc ^= data[i];
-                for (int bit = 0; bit < 8; ++bit) {
-                    crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
-                }
-            }
-            return crc ^ 0xffffffffu;
-        }
 
         // `grey` holds the file's samples, as they are at 8 bits and scaled exactly to 0..255 below that (the decoder
         // repeats their bits), so scaling the transparent sample the same way makes the comparison exact.
@@ -175,45 +31,89 @@ namespace roadscript::cli {
             }
             return out;
         }
-    } // namespace
 
-    std::optional<PngHeader> readPngHeader(const std::string &path) {
-        std::ifstream in(path, std::ios::binary);
-        std::array<unsigned char, 29> start{}; // signature, then IHDR: length, type and 13 bytes of data
-        if (!in || !readAt(in, 0, start.data(), start.size()) ||
-            std::memcmp(start.data(), "\x89PNG\r\n\x1a\n", 8) != 0 || std::memcmp(start.data() + 12, "IHDR", 4) != 0) {
-            return std::nullopt;
-        }
-        PngHeader header;
-        header.bitDepth = start[24];
-        header.colorType = start[25];
-        const int depth = header.bitDepth;
-        if (header.colorType != 0 || (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16)) {
-            return header;
-        }
-        // tRNS comes before the image data. Every step moves forward, so the file's length bounds the walk.
-        std::uint64_t at = 8;
-        std::array<unsigned char, 8> chunk{};
-        while (readAt(in, at, chunk.data(), chunk.size())) {
-            const std::uint32_t length = be32(chunk.data());
-            if (std::memcmp(chunk.data() + 4, "IDAT", 4) == 0 || std::memcmp(chunk.data() + 4, "IEND", 4) == 0) {
-                break;
+        // The decoder reads every BMP that has the 12-byte header of OS/2 1.x as grey: on that path it never looks at
+        // the colours. The same palette and pixel rows behind the 40-byte Windows header are read in full, so such a
+        // file is given that header, in memory. The decoder still does the decoding. Empty when it cannot be read.
+        cv::Mat decodeOs2Bmp(const std::string &path) {
+            std::ifstream in(path, std::ios::binary);
+            std::array<unsigned char, 26> head{};
+            if (!in.read(reinterpret_cast<char *>(head.data()), head.size())) {
+                return {};
             }
-            if (std::memcmp(chunk.data() + 4, "tRNS", 4) == 0 && length == 2) {
-                std::array<unsigned char, 10> body{}; // type, two bytes of data, checksum
-                if (!readAt(in, at + 4, body.data(), body.size())) {
-                    break;
+            const auto get16 = [&head](std::size_t at) {
+                return static_cast<std::uint32_t>(head[at] | head[at + 1] << 8);
+            };
+            const std::uint64_t pixelsAt = get16(10) | static_cast<std::uint64_t>(get16(12)) << 16;
+            const std::uint32_t width = get16(18);
+            const std::uint32_t height = get16(20);
+            const std::uint32_t bits = get16(24);
+            if (width == 0 || height == 0 || (bits != 1 && bits != 4 && bits != 8 && bits != 24 && bits != 32)) {
+                return {};
+            }
+            const std::uint32_t entries = bits <= 8 ? 1u << bits : 0;
+            std::array<unsigned char, 256 * 3> palette{};
+            if (!in.read(reinterpret_cast<char *>(palette.data()), entries * 3)) {
+                return {};
+            }
+
+            // Only the rows the size calls for are copied, or as many of their bytes as the file has.
+            const std::uint64_t rowBytes = (static_cast<std::uint64_t>(width) * bits + 31) / 32 * 4;
+            const std::uint64_t fileBytes = static_cast<std::uint64_t>(in.seekg(0, std::ios::end).tellg());
+            const std::uint64_t pixelBytes =
+                pixelsAt < fileBytes ? std::min(fileBytes - pixelsAt, rowBytes * height) : 0;
+            const std::size_t rowsAt = 54 + entries * 4;
+            if (!in || rowsAt + pixelBytes > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+                return {};
+            }
+
+            std::vector<unsigned char> windows(rowsAt + static_cast<std::size_t>(pixelBytes));
+            const auto put32 = [&windows](std::size_t at, std::uint64_t value) {
+                for (int i = 0; i < 4; ++i) {
+                    windows[at + i] = static_cast<unsigned char>(value >> (8 * i));
                 }
-                if (pngChecksum(body.data(), 6) == be32(body.data() + 6)) {
-                    // Only the low bits that the depth has count, as the PNG specification requires.
-                    header.transparentGrey = static_cast<int>(((body[4] << 8) | body[5]) & ((1u << depth) - 1u));
-                    break;
+            };
+            windows[0] = 'B';
+            windows[1] = 'M';
+            put32(2, windows.size());
+            put32(10, rowsAt);
+            put32(14, 40);
+            put32(18, width);
+            put32(22, height); // positive: bottom row first, as with the old header
+            put32(26, 1 | bits << 16); // one plane
+            for (std::uint32_t i = 0; i < entries; ++i) {
+                std::copy_n(palette.data() + i * 3, 3, windows.data() + 54 + i * 4);
+            }
+            in.seekg(static_cast<std::streamoff>(pixelsAt));
+            if (pixelBytes != 0 && !in.read(reinterpret_cast<char *>(windows.data() + rowsAt),
+                                            static_cast<std::streamsize>(pixelBytes))) {
+                return {};
+            }
+            return cv::imdecode(windows, cv::IMREAD_UNCHANGED);
+        }
+
+        // Behind a BMP header of less than 56 bytes the decoder does not read the colour masks: it hands over the four
+        // stored bytes of each pixel as though they were blue, green, red and alpha. The colours are put in order in
+        // that same buffer, three bytes to a pixel from the start of each row, so nothing as large as the picture is
+        // allocated. The fourth byte is no part of such a picture.
+        cv::Mat orderColours(cv::Mat pixels, const std::array<int, 3> &bytes) {
+            for (int y = 0; y < pixels.rows; ++y) {
+                std::uint8_t *row = pixels.ptr<std::uint8_t>(y);
+                for (int x = 0; x < pixels.cols; ++x) {
+                    const std::uint8_t *stored = row + 4 * x;
+                    const std::uint8_t red = stored[bytes[0]];
+                    const std::uint8_t green = stored[bytes[1]];
+                    const std::uint8_t blue = stored[bytes[2]];
+                    std::uint8_t *out = row + 3 * x;
+                    out[0] = blue;
+                    out[1] = green;
+                    out[2] = red;
                 }
             }
-            at += 12 + static_cast<std::uint64_t>(length);
+            // Three channels over the same memory, with the rows where they were.
+            return pixels.reshape(1).colRange(0, pixels.cols * 3).reshape(3);
         }
-        return header;
-    }
+    } // namespace
 
     bool isSupportedOutputPath(const std::string &path) {
         const std::string extension = fs::path(path).extension().string();
@@ -240,21 +140,7 @@ namespace roadscript::cli {
     }
 
     int readExifOrientation(const std::string &path) {
-        std::ifstream in(path, std::ios::binary);
-        std::array<unsigned char, 12> h{};
-        if (!in || !readAt(in, 0, h.data(), h.size())) {
-            return 1;
-        }
-        if (h[0] == 0xff && h[1] == 0xd8) {
-            return orientationFromJpeg(in);
-        }
-        if (std::memcmp(h.data(), "\x89PNG\r\n\x1a\n", 8) == 0) {
-            return orientationFromPng(in);
-        }
-        if (std::memcmp(h.data(), "RIFF", 4) == 0 && std::memcmp(h.data() + 8, "WEBP", 4) == 0) {
-            return orientationFromWebp(in);
-        }
-        return 1;
+        return inspectImage(path).source.orientation;
     }
 
     cv::Mat applyExifOrientation(const cv::Mat &image, int orientation) {
@@ -365,6 +251,11 @@ namespace roadscript::cli {
     }
 
     LoadedImage loadOrientedImage(const std::string &path) {
+        return loadOrientedImage(inspectImage(path));
+    }
+
+    LoadedImage loadOrientedImage(const ImageInspection &inspected) {
+        const std::string &path = inspected.path;
         LoadedImage result;
         std::error_code ec;
         if (!fs::exists(path, ec)) {
@@ -375,23 +266,44 @@ namespace roadscript::cli {
             result.status = ImageLoadStatus::NotAFile;
             return result;
         }
+        const std::optional<std::array<int, 3>> &maskedBytes = inspected.source.maskedBytes;
+        if (maskedBytes && (*maskedBytes)[0] < 0) { // refused before anything the size of the picture is allocated
+            result.status = ImageLoadStatus::Undecodable;
+            return result;
+        }
         // IMREAD_UNCHANGED keeps alpha and depth and never applies EXIF orientation itself, so it is applied once, here.
         // The codec libraries allocate with malloc, which the OpenCV and C++ failure hooks do not see. errno tells a
         // refused allocation apart from a file that cannot be decoded.
         errno = 0;
-        cv::Mat stored = cv::imread(path, cv::IMREAD_UNCHANGED);
+        cv::Mat stored = inspected.source.os2Header ? decodeOs2Bmp(path) : cv::imread(path, cv::IMREAD_UNCHANGED);
         if (stored.empty()) {
             result.status = errno == ENOMEM ? ImageLoadStatus::OutOfMemory : ImageLoadStatus::Undecodable;
             return result;
         }
-        result.orientation = readExifOrientation(path);
+        if (inspected.readable) {
+            const bool changed = fs::file_size(path, ec) != inspected.fileBytes ||
+                                 fs::last_write_time(path, ec) != inspected.modified;
+            const std::optional<ImageSize> &size = inspected.source.size;
+            if (changed || (size && (static_cast<std::uint32_t>(stored.cols) != size->width ||
+                                     static_cast<std::uint32_t>(stored.rows) != size->height))) {
+                result.status = ImageLoadStatus::Inconsistent;
+                return result;
+            }
+        }
+        if (maskedBytes) {
+            if (stored.type() != CV_8UC4) {
+                result.status = ImageLoadStatus::Inconsistent;
+                return result;
+            }
+            stored = orderColours(stored, *maskedBytes);
+        }
+        result.orientation = inspected.source.orientation;
         result.image = applyExifOrientation(stored, result.orientation);
         // The decoder returns a grey-scale PNG's samples alone and drops the value that tRNS makes transparent.
-        if (result.image.type() == CV_8UC1) {
-            const std::optional<PngHeader> png = readPngHeader(path);
-            if (png && png->transparentGrey && png->bitDepth <= 8) {
-                result.image = greyWithTransparency(result.image, png->bitDepth, *png->transparentGrey);
-            }
+        const SourceMetadata &source = inspected.source;
+        if (result.image.type() == CV_8UC1 && source.transparentGrey && source.bitsPerSample &&
+            *source.bitsPerSample <= 8) {
+            result.image = greyWithTransparency(result.image, *source.bitsPerSample, *source.transparentGrey);
         }
         return result;
     }

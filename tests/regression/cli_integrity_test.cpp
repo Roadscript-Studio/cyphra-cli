@@ -2,6 +2,7 @@
 // and path collisions. Runs the `rse` binary next to this test (or the path in RSE_BIN) on synthetic images.
 
 #include "apps/cli/cli_file_safety.hpp"
+#include "apps/cli/cli_image_inspect.hpp"
 #include "apps/cli/cli_image_io.hpp"
 #include "apps/cli/cli_report.hpp"
 #include "apps/cli/cli_snr.hpp"
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1240,6 +1242,951 @@ namespace {
         }
         check(noTemporaryFiles(dir), "no temporary files after workflows");
     }
+
+    // --- header inspection ---------------------------------------------------------------------------------------------
+
+    std::string littleEndian16(unsigned v) {
+        return {static_cast<char>(v & 0xff), static_cast<char>((v >> 8) & 0xff)};
+    }
+
+    std::string pngHeaderData(std::uint32_t width, std::uint32_t height, int depth, int colorType, int interlace = 0) {
+        return bigEndian32(width) + bigEndian32(height) +
+            std::string{static_cast<char>(depth), static_cast<char>(colorType), '\0', '\0', static_cast<char>(interlace)};
+    }
+
+    // A PNG put together by hand. `rows` are the filtered scanlines, each starting with its filter byte.
+    std::string handPng(std::uint32_t width, std::uint32_t height, int depth, int colorType, const std::string &rows,
+                        const std::string &beforeData = {}, int interlace = 0) {
+        return std::string("\x89PNG\r\n\x1a\n", 8) +
+            pngChunk("IHDR", pngHeaderData(width, height, depth, colorType, interlace)) + beforeData +
+            pngChunk("IDAT", zlibStored(rows)) + pngChunk("IEND", {});
+    }
+
+    std::string scanlines(int width, int height, int bytesPerPixel) {
+        std::string rows;
+        for (int y = 0; y < height; ++y) {
+            rows += '\0';
+            for (int x = 0; x < width * bytesPerPixel; ++x) rows += static_cast<char>((x * 5 + y * 11) % 251);
+        }
+        return rows;
+    }
+
+    std::string adam7Lines(int width, int height) {
+        std::string rows;
+        const int passes[7][4] = {{0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4},
+                                  {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2}};
+        for (const auto &pass : passes) {
+            for (int y = pass[1]; y < height; y += pass[3]) {
+                std::string row;
+                for (int x = pass[0]; x < width; x += pass[2]) row += std::string(3, static_cast<char>((x + y) % 200));
+                if (!row.empty()) rows += '\0' + row;
+            }
+        }
+        return rows;
+    }
+
+    // A BMP with the usual 40-byte header, a longer one, or the old 12-byte one. The pixel bytes are arbitrary.
+    std::string handBmp(int width, int height, int bits, int headerSize, const std::string &palette = {},
+                        int compression = 0) {
+        const int rows = height < 0 ? -height : height;
+        const std::string data(static_cast<std::size_t>(((width * bits + 31) / 32) * 4) * rows, '\x35');
+        std::string info = littleEndian32(static_cast<std::uint32_t>(headerSize));
+        if (headerSize == 12) {
+            info += littleEndian16(width) + littleEndian16(height) + littleEndian16(1) + littleEndian16(bits);
+        } else {
+            info += littleEndian32(static_cast<std::uint32_t>(width)) + littleEndian32(static_cast<std::uint32_t>(height)) +
+                littleEndian16(1) + littleEndian16(bits) + littleEndian32(compression) +
+                littleEndian32(static_cast<std::uint32_t>(data.size())) + std::string(16, '\0');
+            if (compression == 3) { // colour masks: red, green, blue, alpha
+                info += littleEndian32(0x00ff0000) + littleEndian32(0x0000ff00) + littleEndian32(0x000000ff) +
+                    littleEndian32(0xff000000);
+            }
+            info.resize(headerSize, '\0');
+        }
+        const std::uint32_t offset = static_cast<std::uint32_t>(14 + info.size() + palette.size());
+        return "BM" + littleEndian32(offset + static_cast<std::uint32_t>(data.size())) + littleEndian32(0) +
+            littleEndian32(offset) + info + palette + data;
+    }
+
+    std::string paletteOf(int entries, bool colour) {
+        std::string out;
+        for (int i = 0; i < entries; ++i) {
+            const char v = static_cast<char>(i * 255 / std::max(1, entries - 1));
+            out += std::string{v, colour ? static_cast<char>(255 - v) : v, v, '\0'};
+        }
+        return out;
+    }
+
+    // Where the decoder returns a picture, the header must have told the same size, channel count and sample depth.
+    void agreesWithDecoder(const std::string &name, const std::string &bytes) {
+        writeBytes(gDir / name, bytes);
+        const cv::Mat decoded = fromFile(name);
+        const cli::ImageInspection header = cli::inspectImage((gDir / name).string());
+        check(!decoded.empty(), name + ": the decoder reads the fixture");
+        if (decoded.empty()) return;
+        const auto &size = header.source.size;
+        check(size && size->width == static_cast<std::uint32_t>(decoded.cols) &&
+                  size->height == static_cast<std::uint32_t>(decoded.rows),
+              name + ": size from the header matches the decoder",
+              size ? std::to_string(size->width) + "x" + std::to_string(size->height) : "unknown");
+        check(header.decoded.channels == decoded.channels() &&
+                  header.decoded.bytesPerSample == static_cast<int>(decoded.elemSize1()),
+              name + ": channels and sample depth from the header match the decoder",
+              std::to_string(header.decoded.channels.value_or(-1)) + " vs " + std::to_string(decoded.channels()));
+        check(header.decodedBytes() == static_cast<std::uint64_t>(decoded.total() * decoded.elemSize()),
+              name + ": estimated pixel storage");
+    }
+
+    void testHeaderInspection() {
+        const int w = 61, h = 45; // odd sizes, so that padding and interlacing are exercised
+        cv::Mat colour = picture(w, h), alpha, grey, deep;
+        cv::cvtColor(colour, alpha, cv::COLOR_BGR2BGRA);
+        cv::cvtColor(colour, grey, cv::COLOR_BGR2GRAY);
+        colour.convertTo(deep, CV_16U, 257);
+        const auto encoded = [](const std::string &extension, const cv::Mat &image, const std::vector<int> &options = {}) {
+            std::vector<unsigned char> bytes;
+            cv::imencode(extension, image, bytes, options);
+            return std::string(bytes.begin(), bytes.end());
+        };
+
+        agreesWithDecoder("h-rgb.png", encoded(".png", colour));
+        agreesWithDecoder("h-rgba.png", encoded(".png", alpha));
+        agreesWithDecoder("h-grey.png", encoded(".png", grey));
+        agreesWithDecoder("h-deep.png", encoded(".png", deep));
+        agreesWithDecoder("h-rgb.jpg", encoded(".jpg", colour));
+        agreesWithDecoder("h-grey.jpg", encoded(".jpg", grey));
+        const std::string progressive = encoded(".jpg", colour, {cv::IMWRITE_JPEG_PROGRESSIVE, 1});
+        agreesWithDecoder("h-progressive.jpg", progressive);
+        agreesWithDecoder("h-lossy.webp", encoded(".webp", colour, {cv::IMWRITE_WEBP_QUALITY, 80}));
+        agreesWithDecoder("h-lossless.webp", encoded(".webp", colour));
+        agreesWithDecoder("h-alpha.webp", encoded(".webp", alpha));
+        agreesWithDecoder("h-lossy-alpha.webp", encoded(".webp", alpha, {cv::IMWRITE_WEBP_QUALITY, 80}));
+        // Real transparency, which the WebP encoder records; an opaque alpha channel it drops.
+        cv::Mat sheer = alpha.clone();
+        for (int x = 0; x < w; ++x) sheer.col(x).forEach<cv::Vec4b>([x](cv::Vec4b &p, const int *) { p[3] = 40 + x * 3; });
+        for (const auto &[name, quality] : {std::pair<std::string, int>{"h-sheer.webp", 101}, {"h-lossy-sheer.webp", 80}}) {
+            agreesWithDecoder(name, encoded(".webp", sheer, {cv::IMWRITE_WEBP_QUALITY, quality}));
+            const cli::ImageInspection seen = cli::inspectImage((gDir / name).string());
+            check(seen.source.transparency == true && seen.decoded.channels == 4, name + ": transparency is seen");
+        }
+        agreesWithDecoder("h-rgb.bmp", encoded(".bmp", colour));
+        agreesWithDecoder("h-rgba.bmp", encoded(".bmp", alpha));
+        agreesWithDecoder("h-grey.bmp", encoded(".bmp", grey));
+        for (const int binary : {0, 1}) {
+            const std::string suffix = binary ? "-raw" : "-text";
+            const std::vector<int> options{cv::IMWRITE_PXM_BINARY, binary};
+            agreesWithDecoder("h" + suffix + ".ppm", encoded(".ppm", colour, options));
+            agreesWithDecoder("h" + suffix + ".pgm", encoded(".pgm", grey, options));
+            agreesWithDecoder("h" + suffix + ".pbm", encoded(".pbm", grey > 128, options));
+        }
+        agreesWithDecoder("h-deep.ppm", encoded(".ppm", deep));
+        agreesWithDecoder("h.pam", encoded(".pam", colour, {cv::IMWRITE_PAM_TUPLETYPE, cv::IMWRITE_PAM_FORMAT_RGB}));
+        agreesWithDecoder("h-comment.ppm", "P6 # one\n# two\n 61\t45 # three\n255\n" + std::string(w * h * 3, '\x40'));
+        agreesWithDecoder("h-notype.pam", "P7\n# c\n\nWIDTH 61\nHEIGHT 45  \nDEPTH 3\nMAXVAL 255\nENDHDR\n" +
+                                              std::string(w * h * 3, '\x40'));
+        agreesWithDecoder("h-ga.pam", "P7\nWIDTH 61\nHEIGHT 45\nDEPTH 2\nMAXVAL 255\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n" +
+                                          std::string(w * h * 2, '\x40'));
+
+        // PNG forms that an encoder here does not produce.
+        const std::string palette = pngChunk("PLTE", std::string(768, '\x55'));
+        agreesWithDecoder("h-palette.png", handPng(w, h, 8, 3, scanlines(w, h, 1), palette));
+        agreesWithDecoder("h-palette-trns.png",
+                          handPng(w, h, 8, 3, scanlines(w, h, 1), palette + pngChunk("tRNS", std::string(9, '\x10'))));
+        agreesWithDecoder("h-palette-bad.png", handPng(w, h, 8, 3, scanlines(w, h, 1),
+                                                       palette + pngChunk("tRNS", std::string(9, '\x10'), true)));
+        const std::string key = pngChunk("tRNS", std::string(6, '\0'));
+        agreesWithDecoder("h-rgb-trns.png", handPng(w, h, 8, 2, scanlines(w, h, 3), key));
+        agreesWithDecoder("h-rgb-trns-bad.png",
+                          handPng(w, h, 8, 2, scanlines(w, h, 3), pngChunk("tRNS", std::string(6, '\0'), true)));
+        agreesWithDecoder("h-grey-alpha.png", handPng(w, h, 8, 4, scanlines(w, h, 2)));
+        agreesWithDecoder("h-grey4.png", handPng(w, h, 4, 0, scanlines(31, h, 1)));
+        agreesWithDecoder("h-interlaced.png", handPng(w, h, 8, 2, adam7Lines(w, h), {}, 1));
+        agreesWithDecoder("h-animated.png", handPng(w, h, 8, 2, scanlines(w, h, 3),
+                                                    pngChunk("acTL", bigEndian32(1) + bigEndian32(0))));
+
+        // BMP header variants.
+        agreesWithDecoder("h-topdown.bmp", handBmp(w, -h, 24, 40));
+        agreesWithDecoder("h-v5.bmp", handBmp(w, h, 24, 124));
+        agreesWithDecoder("h-masks.bmp", handBmp(w, h, 32, 108, {}, 3));
+        agreesWithDecoder("h-rgb32.bmp", handBmp(w, h, 32, 40));
+        agreesWithDecoder("h-16.bmp", handBmp(w, h, 16, 40));
+        agreesWithDecoder("h-pal-grey.bmp", handBmp(w, h, 8, 40, paletteOf(256, false)));
+        agreesWithDecoder("h-pal-colour.bmp", handBmp(w, h, 8, 40, paletteOf(256, true)));
+        agreesWithDecoder("h-pal1.bmp", handBmp(w, h, 1, 40, paletteOf(2, false)));
+
+        // WebP without its container, which the decoder also accepts.
+        const std::string lossless = encoded(".webp", colour);
+        const std::string lossy = encoded(".webp", colour, {cv::IMWRITE_WEBP_QUALITY, 80});
+        const auto chunkOf = [](const std::string &riff) {
+            std::uint32_t length = 0;
+            for (int i = 3; i >= 0; --i) length = (length << 8) | static_cast<unsigned char>(riff[16 + i]);
+            return riff.substr(12, 8 + length);
+        };
+        agreesWithDecoder("h-bare.webp", chunkOf(lossless).substr(8));
+        agreesWithDecoder("h-chunk-lossless.webp", chunkOf(lossless));
+        agreesWithDecoder("h-chunk-lossy.webp", chunkOf(lossy));
+        cv::Animation animation;
+        cv::Mat second = colour.clone();
+        second.setTo(cv::Scalar(1, 2, 3));
+        animation.frames = {colour, second};
+        animation.durations = {100, 100};
+        cv::imwriteanimation((gDir / "h-animated.webp").string(), animation);
+        agreesWithDecoder("h-animated.webp", readBytes(gDir / "h-animated.webp"));
+        check(cli::inspectImage((gDir / "h-animated.webp").string()).source.animated, "animated WebP is marked so");
+
+        // Damage that the decoder passes over must not hide the size from the header.
+        const std::string jpeg = encoded(".jpg", colour);
+        agreesWithDecoder("h-zero-length.jpg", jpeg.substr(0, 2) + std::string("\xff\xe0\x00\x00", 4) + jpeg.substr(2));
+        agreesWithDecoder("h-nul.pam", "P7\nWIDTH 61" + std::string("\0x", 2) + "\nHEIGHT 45\nDEPTH 3\nMAXVAL 255" +
+                                          std::string("\0\0junk", 6) + "\nENDHDR\n" + std::string(w * h * 3, '\x40'));
+        agreesWithDecoder("h-negative.pam", "P7\nWIDTH 61\nHEIGHT 45\nDEPTH 3\nMAXVAL -55\nENDHDR\n" +
+                                                std::string(w * h * 3, '\x40'));
+        // An FF 00 pair ahead of the EXIF block is read as a segment with a length, and the block after it still counts.
+        const std::string exif = std::string("Exif\0\0", 6) + tiffWithOrientation(6, false);
+        const std::string app1 = std::string("\xff\xe1", 2) + static_cast<char>((exif.size() + 2) >> 8) +
+                                 static_cast<char>((exif.size() + 2) & 0xff) + exif;
+        writeBytes(gDir / "h-stuffed.jpg",
+                   jpeg.substr(0, 2) + std::string("\xff\x00\x00\x06" "abcd", 8) + app1 + jpeg.substr(2));
+        check(cli::inspectImage((gDir / "h-stuffed.jpg").string()).source.orientation == 6,
+              "EXIF after a stuffed byte pair is honoured");
+
+        // PNG honours EXIF wherever it is.
+        const std::string tiff = tiffWithOrientation(6, false);
+        const std::string plain = encoded(".png", colour);
+        writeBytes(gDir / "h-late-exif.png",
+                   plain.substr(0, plain.size() - 12) + pngChunk("eXIf", tiff) + plain.substr(plain.size() - 12));
+        check(cli::inspectImage((gDir / "h-late-exif.png").string()).source.orientation == 6,
+              "EXIF after the image data is honoured");
+
+        // What else the header says.
+        const auto look = [&](const std::string &name) { return cli::inspectImage((gDir / name).string()); };
+        check(look("h-progressive.jpg").source.progressive && !look("h-rgb.jpg").source.progressive,
+              "progressive JPEG is told apart");
+        check(look("h-interlaced.png").source.progressive && !look("h-rgb.png").source.progressive,
+              "interlaced PNG is told apart");
+        check(look("h-animated.png").source.animated && !look("h-rgb.png").source.animated, "APNG is marked so");
+        check(look("h-palette-trns.png").source.transparency == true && look("h-palette.png").source.transparency == false &&
+                  look("h-rgb-trns.png").source.transparency == true && look("h-rgb-trns-bad.png").source.transparency == false,
+              "transparency is reported only where the decoder honours it");
+        check(look("h-deep.png").source.bitsPerSample == 16 && look("h-grey4.png").source.bitsPerSample == 4 &&
+                  look("h-text.pbm").source.bitsPerSample == 1,
+              "encoded sample depth is reported");
+        check(look("h-rgb.png").fileBytes == fs::file_size(gDir / "h-rgb.png") && look("h-rgb.png").readable,
+              "compressed size is reported");
+
+        writeBytes(gDir / "h-turned.jpg", withExif(".jpg", encoded(".jpg", colour), 6, w, h, false));
+        const cli::ImageInspection turned = look("h-turned.jpg");
+        check(turned.source.size && turned.source.size->width == 61 && turned.orientedSize() &&
+                  turned.orientedSize()->width == 45 && turned.orientedSize()->height == 61,
+              "stored and oriented sizes are kept apart");
+        // EXIF after stray bytes is not looked for (as before), and the size is still found, as the decoder finds it.
+        const std::string rotated = withExif(".jpg", encoded(".jpg", colour), 6, w, h, false);
+        writeBytes(gDir / "h-stray.jpg", rotated.substr(0, 2) + std::string("\xff\xff") + rotated.substr(2));
+        check(look("h-stray.jpg").source.orientation == 6 && look("h-stray.jpg").source.size.has_value(),
+              "JPEG fill bytes are passed over");
+
+        // Headers that do not give a usable size: nothing is guessed, and nothing is reported as zero.
+        const std::string png = encoded(".png", colour);
+        const auto unknown = [&](const std::string &what, const std::string &bytes) {
+            writeBytes(gDir / "h-bad.bin", bytes);
+            const cli::ImageInspection header = look("h-bad.bin");
+            check(!header.source.size && !header.pixelCount() && !header.decodedBytes() && !header.orientedSize(),
+                  "no size is taken from " + what);
+        };
+        unknown("an empty file", "");
+        unknown("a few bytes of PNG", png.substr(0, 20));
+        unknown("a zero width", handPng(0, 5, 8, 2, "x"));
+        unknown("a zero height", handPng(5, 0, 8, 2, "x"));
+        unknown("a width past 2^31", handPng(0x80000000u, 5, 8, 2, "x"));
+        unknown("a first chunk that is not IHDR",
+                std::string("\x89PNG\r\n\x1a\n", 8) + pngChunk("tEXt", std::string(13, 'a')) + png.substr(8));
+        unknown("a JPEG with no frame", std::string("\xff\xd8\xff\xd9", 4));
+        unknown("a JPEG cut before its frame", progressive.substr(0, 20));
+        unknown("a JPEG frame of height 0", std::string("\xff\xd8\xff\xc0\x00\x0b\x08\x00\x00\x00\x10\x01\x01\x11\x00", 15));
+        unknown("a segment shorter than itself", std::string("\xff\xd8\xff\xe0\x00\x01", 6));
+        unknown("a BMP of the lowest height", handBmp(4, 4, 24, 40).substr(0, 22) + littleEndian32(0x80000000u) +
+                                                  handBmp(4, 4, 24, 40).substr(26));
+        unknown("a BMP of negative width", handBmp(4, 4, 24, 40).substr(0, 18) + littleEndian32(0xfffffffcu) +
+                                               handBmp(4, 4, 24, 40).substr(22));
+        unknown("a BMP with an unknown header", handBmp(4, 4, 24, 40).substr(0, 14) + littleEndian32(20) +
+                                                    handBmp(4, 4, 24, 40).substr(18));
+        unknown("letters where a number belongs", "P6\nab cd\n255\n");
+        unknown("a number past 2^31", "P6\n99999999999999999999 4\n255\n");
+        unknown("a netpbm maximum of 0", "P6\n4 4\n0\n");
+        unknown("a netpbm maximum past 65535", "P6\n4 4\n70000\n");
+        unknown("a netpbm header that just stops", "P6\n4 4");
+        unknown("a comment without an end", "P6\n# " + std::string(100000, 'c'));
+        unknown("a PAM without a height", "P7\nWIDTH 4\nDEPTH 3\nMAXVAL 255\nENDHDR\n");
+        unknown("a PAM with two widths", "P7\nWIDTH 4\nWIDTH 5\nHEIGHT 4\nDEPTH 3\nMAXVAL 255\nENDHDR\n");
+        unknown("a PAM with an unknown field", "P7\nWIDTH 4\nCOLOUR 1\nENDHDR\n");
+        unknown("a PAM of five channels", "P7\nWIDTH 4\nHEIGHT 4\nDEPTH 5\nMAXVAL 255\nENDHDR\n");
+        unknown("a WebP with a wrong start code", lossy.substr(0, 23) + "xyz" + lossy.substr(26));
+        unknown("text", "not a picture at all, but long enough to be looked at closely by every reader");
+
+        // Sizes that do not fit are reported as they are, and arithmetic on them does not wrap.
+        writeBytes(gDir / "h-wide.png", handPng(1000000, 1, 8, 2, "x"));
+        check(look("h-wide.png").pixelCount() == 1000000u, "a very wide picture");
+        writeBytes(gDir / "h-tall.png", handPng(1, 0x7fffffffu, 8, 2, "x"));
+        check(look("h-tall.png").pixelCount() == 0x7fffffffull, "a very tall picture");
+        writeBytes(gDir / "h-most.png", handPng(0x7fffffffu, 0x7fffffffu, 16, 6, "x"));
+        check(look("h-most.png").pixelCount() == 0x7fffffffull * 0x7fffffffull && !look("h-most.png").decodedBytes(),
+              "pixel storage past 64 bits is unknown, not wrapped");
+
+        check(!cli::inspectImage((gDir / "h-none.png").string()).readable && !cli::inspectImage(gDir.string()).readable,
+              "a missing file and a folder are not readable");
+    }
+
+    // --- pictures that can be described but not marked ------------------------------------------------------------------
+
+    void testUnsupportedPixels() {
+        const fs::path dir = gDir / "kinds";
+        fs::create_directories(dir);
+        const int w = 400, h = 320;
+        const cv::Mat colour = picture(w, h);
+        cv::Mat grey, deep, deepGrey, deepAlpha;
+        cv::cvtColor(colour, grey, cv::COLOR_BGR2GRAY);
+        colour.convertTo(deep, CV_16U, 257);
+        grey.convertTo(deepGrey, CV_16U, 257);
+        cv::cvtColor(deep, deepAlpha, cv::COLOR_BGR2BGRA);
+        cv::imwrite((dir / "rgb.png").string(), colour);
+        cv::imwrite((dir / "deep.png").string(), deep);
+        cv::imwrite((dir / "deep-grey.png").string(), deepGrey);
+        cv::imwrite((dir / "deep-alpha.png").string(), deepAlpha);
+        cv::imwrite((dir / "deep.ppm").string(), deep);
+        const std::string pam = "P7\nWIDTH 400\nHEIGHT 320\nDEPTH 2\nMAXVAL ";
+        writeBytes(dir / "two.pam", pam + "255\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n" + std::string(w * h * 2, '\x60'));
+        writeBytes(dir / "deep-two.pam",
+                   pam + "65535\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n" + std::string(w * h * 4, '\x60'));
+        // Stored in two channels, decoded into four: supported. So is a 1-bit picture.
+        writeBytes(dir / "grey-alpha.png", handPng(w, h, 8, 4, scanlines(w, h, 2)));
+        writeBytes(dir / "one-bit.png", handPng(w, h, 1, 0, scanlines(w / 8, h, 1)));
+
+        const Run plain = rse("info --in kinds/rgb.png --message hi --json");
+        check(contains(plain.out, "\"fits\": true") && !contains(plain.out, "embeddable") &&
+                  !contains(plain.out, "input_unsupported"),
+              "an ordinary picture is reported as before", plain.out);
+        const auto capacityOf = [](const std::string &json) {
+            const std::size_t at = json.find("\"capacity_bits\": ");
+            return at == std::string::npos ? std::string() : json.substr(at, json.find(',', at) - at);
+        };
+        for (const std::string name : {"grey-alpha.png", "one-bit.png"}) {
+            const Run r = rse("info --in kinds/" + name + " --message hi --json");
+            check(contains(r.out, "\"fits\": true") && !contains(r.out, "embeddable"), name + ": supported", r.out);
+        }
+        const Run both = rse("embed --in kinds/grey-alpha.png --out kinds/out.png --msg-block hi");
+        check(both.code == 0 && rse("extract --in kinds/out.png").code == 0, "grey with alpha is marked and read back",
+              both.err);
+        // Black and white alone may not hold a mark, but it is not refused for what it is.
+        check(!contains(rse("embed --in kinds/one-bit.png --out kinds/bit.png --msg-block hi --json").out, "invalid_image"),
+              "a 1-bit picture is not refused as unsupported");
+
+        for (const std::string name :
+             {"deep.png", "deep-grey.png", "deep-alpha.png", "deep.ppm", "two.pam", "deep-two.pam"}) {
+            const std::string in = "info --in kinds/" + name;
+            const Run json = rse(in + " --json");
+            check(json.code == 0 && contains(json.out, "\"width\": 400") && contains(json.out, "\"height\": 320") &&
+                      contains(json.out, "\"embeddable\": false") && contains(json.out, "\"input_unsupported\": true") &&
+                      !contains(json.out, "input_incomplete") && !contains(json.out, "\"fits\""),
+                  name + ": described, and said not to be embeddable", json.out);
+            check(!capacityOf(json.out).empty() && capacityOf(json.out) == capacityOf(plain.out),
+                  name + ": the figures for its dimensions are still given in JSON", json.out);
+            const Run message = rse(in + " --message hi --json");
+            check(message.code == 0 && contains(message.out, "\"fits\": false") &&
+                      contains(message.out, "\"message_bytes\": 2"),
+                  name + ": no message fits", message.out);
+            const Run human = rse(in + " --message hi");
+            check(human.code == 0 && contains(human.out, "not suitable") && contains(human.out, "Dimensions") &&
+                      contains(human.out, name == "two.pam" ? "two channels." : "16-bit samples.") &&
+                      !contains(human.out, "Usable message") && !contains(human.out, "Fits"),
+                  name + ": the report on screen offers no capacity", human.out);
+            const Run mosaic = rse(in + " --protocol mosaic --message hi --json");
+            check(mosaic.code == 0 && contains(mosaic.out, "\"fits\": false") &&
+                      contains(mosaic.out, "\"embeddable\": false") && contains(mosaic.out, "\"input_unsupported\": true"),
+                  name + ": Mosaic says the same, without trying to embed", mosaic.out + mosaic.err);
+            const Run mosaicHuman = rse(in + " --protocol mosaic --message hi");
+            check(mosaicHuman.code == 0 && contains(mosaicHuman.out, "not suitable") &&
+                      !contains(mosaicHuman.out, "Supported") && !contains(mosaicHuman.out, "Fits"),
+                  name + ": Mosaic on screen", mosaicHuman.out + mosaicHuman.err);
+            for (const std::string extra : {"", " --key k", " --protocol mosaic"}) {
+                const Run e = rse("embed --in kinds/" + name + " --out kinds/no.png --msg-block " + std::string(3000, 'x') +
+                                  extra + " --json");
+                check(e.code == 1 && contains(e.out, "\"error_code\": \"invalid_image\""),
+                      name + ": embed refuses it" + extra, e.out);
+            }
+        }
+        check(!fs::exists(dir / "no.png"), "nothing is written for a refused picture");
+
+        // Large enough for Mosaic, which answers "does it fit" by embedding: only for a picture embed would take.
+        cv::Mat roomy, roomyDeep;
+        roomy = picture(1200, 1200);
+        roomy.convertTo(roomyDeep, CV_16U, 257);
+        cv::imwrite((dir / "roomy.png").string(), roomy);
+        cv::imwrite((dir / "roomy-deep.png").string(), roomyDeep);
+        const Run fits = rse("info --in kinds/roomy.png --protocol mosaic --message hi --json");
+        check(contains(fits.out, "\"supported\": true") && contains(fits.out, "\"fits\": true"),
+              "a picture large enough for Mosaic is tried", fits.out);
+        const Run not16 = rse("info --in kinds/roomy-deep.png --protocol mosaic --message hi --json");
+        check(not16.code == 0 && contains(not16.out, "\"supported\": true") && contains(not16.out, "\"fits\": false") &&
+                  contains(not16.out, "\"embeddable\": false"),
+              "and the same size at 16 bits is not", not16.out + not16.err);
+        writeBytes(dir / "info.rsx", "info {\n  in: \"kinds/deep.png\"\n}\n");
+        const Run flow = rse("run kinds/info.rsx");
+        check(flow.code == 0 && contains(flow.out, "not suitable") && !contains(flow.out, "Usable message"),
+              "a workflow info step says the same", flow.out + flow.err);
+    }
+
+    // --- BMP with the old OS/2 header -----------------------------------------------------------------------------------
+
+    // Rows bottom first, each padded to four bytes. `values` holds palette indices (up to 8 bits), or BGR or BGRA.
+    std::string bmpRows(const cv::Mat &values, int bits) {
+        const std::size_t rowBytes = static_cast<std::size_t>((values.cols * bits + 31) / 32) * 4;
+        std::string out;
+        for (int y = values.rows - 1; y >= 0; --y) {
+            std::string row(rowBytes, '\0');
+            for (int x = 0; x < values.cols; ++x) {
+                if (bits <= 8) {
+                    const int index = values.at<unsigned char>(y, x);
+                    row[x * bits / 8] = static_cast<char>(row[x * bits / 8] | index << (8 - bits - x * bits % 8));
+                } else {
+                    for (int c = 0; c < bits / 8; ++c) {
+                        row[x * bits / 8 + c] = static_cast<char>(values.ptr<unsigned char>(y, x)[c]);
+                    }
+                }
+            }
+            out += row;
+        }
+        return out;
+    }
+
+    std::string os2Bmp(const cv::Mat &values, int bits, const std::vector<cv::Vec3b> &palette, int gap = 0) {
+        std::string entries;
+        for (const cv::Vec3b &colour : palette) {
+            entries += std::string{static_cast<char>(colour[0]), static_cast<char>(colour[1]), static_cast<char>(colour[2])};
+        }
+        const std::string rows = bmpRows(values, bits);
+        const auto offset = static_cast<std::uint32_t>(14 + 12 + entries.size() + gap);
+        return "BM" + littleEndian32(offset + static_cast<std::uint32_t>(rows.size())) + littleEndian32(0) +
+            littleEndian32(offset) + littleEndian32(12) + littleEndian16(values.cols) + littleEndian16(values.rows) +
+            littleEndian16(1) + littleEndian16(bits) + entries + std::string(gap, '\x7e') + rows;
+    }
+
+    // What the fixture means, worked out from its own numbers and nothing else.
+    cv::Mat meaning(const cv::Mat &values, const std::vector<cv::Vec3b> &palette, bool grey) {
+        cv::Mat out(values.size(), grey ? CV_8UC1 : CV_8UC3);
+        for (int y = 0; y < values.rows; ++y) {
+            for (int x = 0; x < values.cols; ++x) {
+                if (palette.empty()) {
+                    const unsigned char *p = values.ptr<unsigned char>(y, x);
+                    out.at<cv::Vec3b>(y, x) = cv::Vec3b(p[0], p[1], p[2]);
+                } else if (grey) {
+                    out.at<unsigned char>(y, x) = palette[values.at<unsigned char>(y, x)][0];
+                } else {
+                    out.at<cv::Vec3b>(y, x) = palette[values.at<unsigned char>(y, x)];
+                }
+            }
+        }
+        return out;
+    }
+
+    bool samePixels(const cv::Mat &a, const cv::Mat &b) {
+        return a.type() == b.type() && a.size() == b.size() && cv::norm(a, b, cv::NORM_INF) == 0;
+    }
+
+    std::vector<cv::Vec3b> os2Palette(int bits, bool grey) {
+        std::vector<cv::Vec3b> palette;
+        for (int i = 0; i < 1 << bits; ++i) {
+            const auto level = static_cast<unsigned char>(i * 255 / ((1 << bits) - 1));
+            palette.push_back(grey ? cv::Vec3b(level, level, level)
+                                   : cv::Vec3b(static_cast<unsigned char>(i * 37 + 200),
+                                               static_cast<unsigned char>(i * 91 + 30), level));
+        }
+        return palette;
+    }
+
+    void testOs2Bmp() {
+        const fs::path dir = gDir / "os2";
+        fs::create_directories(dir);
+        const auto load = [&](const std::string &bytes) {
+            writeBytes(dir / "f.bmp", bytes);
+            return cli::loadOrientedImage((dir / "f.bmp").string());
+        };
+        const auto pattern = [](int w, int h, int bits) {
+            cv::Mat values(h, w, bits <= 8 ? CV_8UC1 : CV_8UC(bits / 8));
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w * values.channels(); ++x) {
+                    values.ptr<unsigned char>(y)[x] =
+                        static_cast<unsigned char>((x * 29 + y * 71 + 3) % (bits <= 8 ? 1 << bits : 256));
+                }
+            }
+            return values;
+        };
+
+        for (const int bits : {1, 4, 8, 24, 32}) {
+            for (const bool grey : {false, true}) {
+                if (grey && bits > 8) continue;
+                const std::vector<cv::Vec3b> palette = bits <= 8 ? os2Palette(bits, grey) : std::vector<cv::Vec3b>{};
+                int wrong = 0;
+                for (const int w : {1, 2, 3, 5, 9, 31, 32, 33}) {
+                    for (const int h : {1, 2, 7}) {
+                        const cv::Mat values = pattern(w, h, bits);
+                        const cli::LoadedImage got = load(os2Bmp(values, bits, palette, w % 3 == 0 ? 6 : 0));
+                        const cli::ImageInspection header = cli::inspectImage((dir / "f.bmp").string());
+                        const cv::Mat expected = meaning(values, palette, grey);
+                        wrong += got.status == cli::ImageLoadStatus::Ok && samePixels(got.image, expected) &&
+                                         header.source.os2Header &&
+                                         header.decoded.channels == (grey ? 1 : 3) &&
+                                         header.orientedSize()->width == static_cast<std::uint32_t>(w)
+                                     ? 0 : 1;
+                    }
+                }
+                check(wrong == 0, std::to_string(bits) + "-bit " + (grey ? "grey" : "colour") +
+                                      " OS/2 BMP keeps its values", std::to_string(wrong) + " wrong");
+            }
+        }
+
+        const std::vector<cv::Vec3b> colours = os2Palette(8, false);
+        const cv::Mat values = pattern(33, 21, 8);
+        const std::string whole = os2Bmp(values, 8, colours);
+        check(samePixels(load(whole + std::string(5000, 'x')).image, meaning(values, colours, false)),
+              "bytes after the last row are ignored");
+        const auto unreadable = [&](const std::string &what, const std::string &bytes) {
+            const cli::LoadedImage got = load(bytes);
+            check(got.status == cli::ImageLoadStatus::Undecodable && got.image.empty(), what + " is not read");
+        };
+        unreadable("an OS/2 BMP short of its last byte", whole.substr(0, whole.size() - 1));
+        unreadable("an OS/2 BMP cut inside its palette", whole.substr(0, 200));
+        unreadable("an OS/2 BMP cut inside its header", whole.substr(0, 20));
+        unreadable("an OS/2 BMP of no width", whole.substr(0, 18) + littleEndian16(0) + whole.substr(20));
+        unreadable("a 16-bit OS/2 BMP", whole.substr(0, 24) + littleEndian16(16) + whole.substr(26));
+        unreadable("an OS/2 BMP whose rows start past its end",
+                   whole.substr(0, 10) + littleEndian32(0x7fffff00u) + whole.substr(14));
+
+        // A size past the decoder's limit, on a small file: reported as before, and the limit flags still come first.
+        writeBytes(dir / "huge.bmp", whole.substr(0, 18) + littleEndian16(65535) + littleEndian16(65535) +
+                                         littleEndian16(1) + littleEndian16(24) + std::string(64, '\0'));
+        check(contains(rse("info --in os2/huge.bmp --json").out, "\"error_code\": \"image_too_large\""),
+              "a declared size past the decoder's limit is refused as before");
+        check(contains(rse("info --in os2/huge.bmp --max-pixels 1000 --json").out, "\"error_code\": \"limit_exceeded\""),
+              "and the pixel limit speaks first");
+
+        // From end to end: colour is kept in the marked picture, and a marked picture saved this way is read.
+        const cv::Mat colour = picture(640, 480);
+        writeBytes(dir / "colour.bmp", os2Bmp(colour, 24, {}));
+        const Run info = rse("info --in os2/colour.bmp --message hi --json");
+        check(contains(info.out, "\"width\": 640") && contains(info.out, "\"fits\": true"), "info reads it", info.out);
+        const Run embed = rse("embed --in os2/colour.bmp --out os2/marked.png --msg-block kept");
+        const cv::Mat marked = cv::imread((dir / "marked.png").string(), cv::IMREAD_UNCHANGED);
+        check(embed.code == 0 && marked.type() == CV_8UC3 && meanDifference(marked, colour) < 6.0,
+              "the marked picture has the colours of the source", embed.out + embed.err);
+        writeBytes(dir / "marked.bmp", os2Bmp(marked, 24, {}));
+        const Run extract = rse("extract --in os2/marked.bmp");
+        check(extract.code == 0 && contains(extract.out, "kept"), "the message is read from an OS/2 BMP", extract.out);
+        check(contains(rse("info --in os2/colour.bmp --max-pixels 307199 --json").out, "limit_exceeded") &&
+                  !contains(rse("info --in os2/colour.bmp --max-pixels 307200 --json").out, "limit_exceeded"),
+              "the pixel limit at its boundary");
+        writeBytes(dir / "grey.bmp", os2Bmp(pattern(640, 480, 8), 8, os2Palette(8, true)));
+        check(rse("embed --in os2/grey.bmp --out os2/grey-marked.png --msg-block g").code == 0 &&
+                  rse("extract --in os2/grey-marked.png").code == 0,
+              "a grey OS/2 BMP is marked and read back");
+        writeBytes(dir / "w.rsx", "embed {\n  in: \"os2/colour.bmp\"\n  out: \"os2/flow.png\"\n  msg_block: \"f\"\n}\n");
+        const Run flow = rse("run os2/w.rsx");
+        const cv::Mat flowed = cv::imread((dir / "flow.png").string(), cv::IMREAD_UNCHANGED);
+        check(flow.code == 0 && flowed.type() == CV_8UC3 && meanDifference(flowed, colour) < 6.0,
+              "a workflow keeps the colours too", flow.out + flow.err);
+
+        // Ordinary BMPs, colour and grey, are read as before.
+        cv::Mat grey;
+        cv::cvtColor(colour, grey, cv::COLOR_BGR2GRAY);
+        for (const cv::Mat &source : {colour, grey}) {
+            cv::imwrite((dir / "w.bmp").string(), source);
+            check(samePixels(cli::loadOrientedImage((dir / "w.bmp").string()).image, source) &&
+                      !cli::inspectImage((dir / "w.bmp").string()).source.os2Header,
+                  "a Windows BMP keeps its channels and values");
+        }
+        check(noTemporaryFiles(dir), "no temporary files after OS/2 tests");
+    }
+
+    // --- colour masks of 32-bit BMPs -----------------------------------------------------------------------------------
+
+    constexpr std::uint32_t kByte0 = 0x000000ffu, kByte1 = 0x0000ff00u, kByte2 = 0x00ff0000u, kByte3 = 0xff000000u;
+
+    struct Masked {
+        std::array<std::uint32_t, 3> masks{kByte2, kByte1, kByte0}; // red, green, blue
+        int header = 40;
+        int compression = 3;
+        std::uint32_t alphaMask = 0; // inside the header, where it has room
+        int spare = -1;              // the value of the byte no colour uses; -1 makes it differ from pixel to pixel
+        bool topDown = false;
+        int offset = -1;             // where the header says the rows start; -1 is where they do
+    };
+
+    // A 32-bit BMP holding `colour` (8-bit, three channels) in the layout its masks describe.
+    std::string maskedBmp(const cv::Mat &colour, const Masked &how) {
+        std::uint32_t unused = 0xffffffffu;
+        for (const std::uint32_t mask : how.masks) unused &= ~mask;
+        std::string rows;
+        for (int row = 0; row < colour.rows; ++row) {
+            const int y = how.topDown ? row : colour.rows - 1 - row;
+            for (int x = 0; x < colour.cols; ++x) {
+                const cv::Vec3b bgr = colour.at<cv::Vec3b>(y, x);
+                std::uint32_t pixel = 0;
+                for (int c = 0; c < 3; ++c) {
+                    const std::uint32_t mask = how.masks[static_cast<std::size_t>(c)];
+                    if (mask != 0) pixel |= (static_cast<std::uint32_t>(bgr[2 - c]) << std::countr_zero(mask)) & mask;
+                }
+                const auto filler = static_cast<std::uint32_t>(how.spare < 0 ? (x * 11 + y * 3 + 7) % 256 : how.spare);
+                pixel |= (filler * 0x01010101u) & unused;
+                rows += littleEndian32(pixel);
+            }
+        }
+        std::string info = littleEndian32(static_cast<std::uint32_t>(how.header)) +
+            littleEndian32(static_cast<std::uint32_t>(colour.cols)) +
+            littleEndian32(static_cast<std::uint32_t>(how.topDown ? -colour.rows : colour.rows)) + littleEndian16(1) +
+            littleEndian16(32) + littleEndian32(static_cast<std::uint32_t>(how.compression)) +
+            littleEndian32(static_cast<std::uint32_t>(rows.size())) + std::string(16, '\0');
+        std::string after;
+        if (how.compression == 3) {
+            const std::string masks =
+                littleEndian32(how.masks[0]) + littleEndian32(how.masks[1]) + littleEndian32(how.masks[2]);
+            if (how.header == 40) {
+                after = masks;
+            } else {
+                info += masks + littleEndian32(how.alphaMask);
+            }
+        }
+        info.resize(static_cast<std::size_t>(how.header), '\0');
+        const auto offset = static_cast<std::uint32_t>(how.offset >= 0 ? how.offset : 14 + info.size() + after.size());
+        return "BM" + littleEndian32(offset + static_cast<std::uint32_t>(rows.size())) + littleEndian32(0) +
+            littleEndian32(offset) + info + after + rows;
+    }
+
+    cv::Mat colourPattern(int width, int height) {
+        cv::Mat image(height, width, CV_8UC3);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                image.at<cv::Vec3b>(y, x) = cv::Vec3b(static_cast<unsigned char>(10 + x * 7 + y * 5),
+                                                      static_cast<unsigned char>(90 + x + y * 17),
+                                                      static_cast<unsigned char>(200 + x * 3 + y));
+            }
+        }
+        return image;
+    }
+
+    void testBmpMasks() {
+        const fs::path dir = gDir / "masks";
+        fs::create_directories(dir);
+        const auto load = [&](const std::string &bytes) {
+            writeBytes(dir / "f.bmp", bytes);
+            return cli::loadOrientedImage((dir / "f.bmp").string());
+        };
+        const auto inspect = [&] { return cli::inspectImage((dir / "f.bmp").string()); };
+        const std::array<std::uint32_t, 4> byte{kByte0, kByte1, kByte2, kByte3};
+
+        // Every way of giving red, green and blue a byte each.
+        for (const int header : {40, 52}) {
+            int wrong = 0, disagree = 0, cases = 0;
+            for (int r = 0; r < 4; ++r) {
+                for (int g = 0; g < 4; ++g) {
+                    for (int b = 0; b < 4; ++b) {
+                        if (r == g || r == b || g == b) continue;
+                        Masked how{{byte[r], byte[g], byte[b]}, header};
+                        for (const int w : {1, 2, 3, 5, 31, 32, 33}) {
+                            for (const int h : {1, 2, 7}) {
+                                how.topDown = (w + h) % 2 == 0;
+                                const cv::Mat colour = colourPattern(w, h);
+                                const cli::LoadedImage got = load(maskedBmp(colour, how));
+                                const cli::ImageInspection seen = inspect();
+                                ++cases;
+                                wrong += got.status == cli::ImageLoadStatus::Ok && samePixels(got.image, colour) &&
+                                                 seen.source.maskedBytes == std::array<int, 3>{r, g, b} &&
+                                                 seen.source.color == cli::ColorModel::Rgb &&
+                                                 seen.source.transparency == false && seen.decoded.channels == 4
+                                             ? 0 : 1;
+                            }
+                        }
+                        // The same pixels behind a header whose masks the decoder reads for itself.
+                        Masked longer = how;
+                        longer.header = 124;
+                        const cv::Mat colour = colourPattern(33, 7);
+                        writeBytes(dir / "v5.bmp", maskedBmp(colour, longer));
+                        const cv::Mat reference = fromFile("masks/v5.bmp");
+                        disagree += reference.channels() == 4 &&
+                                            samePixels(load(maskedBmp(colour, how)).image, threeChannels(reference))
+                                        ? 0 : 1;
+                    }
+                }
+            }
+            const std::string what = "masks behind a " + std::to_string(header) + "-byte header";
+            check(wrong == 0, what + " give the colours they describe",
+                  std::to_string(wrong) + " wrong of " + std::to_string(cases));
+            check(disagree == 0, what + " read as the decoder reads them in a 124-byte header",
+                  std::to_string(disagree));
+        }
+
+        // The unused byte is not transparency, whatever it holds. A fourth mask after the three means nothing here.
+        const cv::Mat small = colourPattern(33, 7);
+        for (const int spare : {0, 255, -1}) {
+            Masked how;
+            how.spare = spare;
+            const cli::LoadedImage got = load(maskedBmp(small, how));
+            check(samePixels(got.image, small), "standard masks, unused byte " + std::to_string(spare) + ": no alpha");
+        }
+
+        // Longer headers and files without masks are read as before.
+        for (const int header : {56, 108, 124}) {
+            Masked how{{kByte0, kByte1, kByte2}, header};
+            cli::LoadedImage got = load(maskedBmp(small, how));
+            check(got.image.type() == CV_8UC4 && samePixels(threeChannels(got.image), small) &&
+                      cv::norm(alphaOf(got.image), cv::Mat(small.size(), CV_8UC1, cv::Scalar(255)), cv::NORM_INF) == 0 &&
+                      !inspect().source.maskedBytes,
+                  std::to_string(header) + "-byte header without an alpha mask stays opaque");
+            how.alphaMask = kByte3;
+            got = load(maskedBmp(small, how));
+            bool kept = got.image.type() == CV_8UC4 && samePixels(threeChannels(got.image), small);
+            for (int x = 0; kept && x < small.cols; ++x) {
+                kept = got.image.at<cv::Vec4b>(0, x)[3] == (x * 11 + 7) % 256;
+            }
+            check(kept, std::to_string(header) + "-byte header with an alpha mask keeps its alpha");
+        }
+        {
+            Masked how;
+            how.compression = 0;
+            check(samePixels(load(maskedBmp(small, how)).image, small) && !inspect().source.maskedBytes,
+                  "a 32-bit BMP without masks is read as before");
+        }
+
+        // Masks that cannot be followed exactly: nothing is decoded.
+        const auto unreadable = [&](const std::string &what, const std::string &bytes) {
+            const cli::LoadedImage got = load(bytes);
+            check(got.status == cli::ImageLoadStatus::Undecodable && got.image.empty(), what + " is not read");
+        };
+        const std::array<std::pair<const char *, std::array<std::uint32_t, 3>>, 8> bad{{
+            {"a missing red mask", {0, kByte1, kByte0}},
+            {"a missing green mask", {kByte2, 0, kByte0}},
+            {"a missing blue mask", {kByte2, kByte1, 0}},
+            {"two colours in one byte", {kByte2, kByte2, kByte0}},
+            {"masks that overlap", {0x00ffff00u, kByte1, kByte0}},
+            {"a mask across two bytes", {0x0007f800u, kByte0, kByte3}},
+            {"ten-bit masks", {0x3ff00000u, 0x000ffc00u, 0x000003ffu}},
+            {"a mask in two pieces", {0x00f0000fu, kByte1, 0x000f00f0u}},
+        }};
+        for (const auto &[what, masks] : bad) {
+            unreadable(what, maskedBmp(small, Masked{masks}));
+        }
+        // Only the stated header size differs from a file that is read: the masks and rows are where they were.
+        for (const int header : {36, 44, 48}) {
+            std::string odd = maskedBmp(small, Masked{});
+            odd.replace(14, 4, littleEndian32(static_cast<std::uint32_t>(header)));
+            unreadable("masks behind a " + std::to_string(header) + "-byte header", odd);
+        }
+        for (const int offset : {54, 65}) {
+            Masked how;
+            how.offset = offset;
+            unreadable("rows that start inside the masks, at " + std::to_string(offset), maskedBmp(small, how));
+        }
+        const std::string whole = maskedBmp(small, Masked{});
+        for (const std::size_t length : {std::size_t{33}, std::size_t{54}, std::size_t{65}, whole.size() - 1}) {
+            unreadable("a masked BMP cut at " + std::to_string(length), whole.substr(0, length));
+        }
+
+        // From end to end, against the same colours saved as PNG.
+        const cv::Mat colour = picture(640, 480);
+        cv::imwrite((dir / "source.png").string(), colour);
+        const Run fromPng = rse("embed --in masks/source.png --out masks/from-png.png --msg-block masks --json");
+        const cv::Mat expected = cv::imread((dir / "from-png.png").string(), cv::IMREAD_UNCHANGED);
+        check(fromPng.code == 0 && expected.type() == CV_8UC3, "the reference embeds", fromPng.out + fromPng.err);
+        const std::array<std::pair<const char *, Masked>, 4> layouts{{
+            {"standard", Masked{{kByte2, kByte1, kByte0}, 40, 3, 0, 0}},
+            {"reversed", Masked{{kByte0, kByte1, kByte2}, 40, 3, 0, 0}},
+            {"xbgr", Masked{{kByte1, kByte2, kByte3}, 52}},
+            {"xrgb", Masked{{kByte3, kByte2, kByte1}, 40}},
+        }};
+        for (const auto &[name, how] : layouts) {
+            const std::string in = std::string("masks/") + name + ".bmp";
+            const std::string out = std::string("masks/") + name + ".png";
+            writeBytes(gDir / in, maskedBmp(colour, how));
+            const Run embed = rse("embed --in " + in + " --out " + out + " --msg-block masks --json");
+            const cv::Mat marked = cv::imread((gDir / out).string(), cv::IMREAD_UNCHANGED);
+            const bool same = embed.code == 0 && !marked.empty() && samePixels(marked, expected);
+            check(same, std::string(name) + ": marked pixels are those of the same colours in a PNG",
+                  embed.out + embed.err);
+            char figure[64] = "";
+            if (same) {
+                std::snprintf(figure, sizeof figure, "\"snr\": %.2f",
+                              roadscript::watermark::SNRRatio(colour, marked));
+            }
+            check(same && contains(embed.out, figure) && contains(fromPng.out, figure),
+                  std::string(name) + ": signal-to-noise is measured against the source colours", embed.out + figure);
+            writeBytes(dir / "again.bmp", maskedBmp(marked.empty() ? colour : marked, how));
+            const Run extract = rse("extract --in masks/again.bmp");
+            check(extract.code == 0 && contains(extract.out, "masks"),
+                  std::string(name) + ": the message is recovered from the same layout", extract.out + extract.err);
+            check(rse("verify --in masks/again.bmp").code == 0, std::string(name) + ": verify");
+        }
+        const Run info = rse("info --in masks/reversed.bmp --message hi --json");
+        check(contains(info.out, "\"width\": 640") && contains(info.out, "\"fits\": true") &&
+                  !contains(info.out, "input_unsupported"),
+              "info reads a masked BMP", info.out);
+        const Run toBmp = rse("embed --in masks/reversed.bmp --out masks/out.bmp --msg-block masks");
+        check(toBmp.code == 0 && samePixels(cv::imread((dir / "out.bmp").string(), cv::IMREAD_UNCHANGED), expected),
+              "written as BMP, the pixels are the same", toBmp.out + toBmp.err);
+        writeBytes(dir / "w.rsx",
+                   "embed {\n  in: \"masks/reversed.bmp\"\n  out: \"masks/flow.png\"\n  msg_block: \"masks\"\n}\n");
+        const Run flow = rse("run masks/w.rsx");
+        check(flow.code == 0 && samePixels(cv::imread((dir / "flow.png").string(), cv::IMREAD_UNCHANGED), expected),
+              "a workflow gives the same pixels", flow.out + flow.err);
+
+        // A refusal writes nothing, and the limits are still looked at first.
+        writeBytes(dir / "bad.bmp", maskedBmp(colour, Masked{{kByte2, kByte2, kByte0}}));
+        const Run refusedEmbed = rse("embed --in masks/bad.bmp --out masks/bad.png --msg-block masks --json");
+        check(refusedEmbed.code != 0 && !fs::exists(dir / "bad.png") && contains(refusedEmbed.out, "not a readable image"),
+              "embed refuses unusable masks and writes nothing", refusedEmbed.out);
+        check(contains(rse("embed --in masks/bad.bmp --out masks/bad.png --msg-block m --max-pixels 100 --json").out,
+                       "limit_exceeded"),
+              "the pixel limit speaks before the masks");
+        check(noTemporaryFiles(dir), "no temporary files after mask tests");
+    }
+
+    // --- checks before decoding ----------------------------------------------------------------------------------------
+
+    void testPreflight() {
+        const int w = 400, h = 300;
+        const cv::Mat colour = picture(w, h);
+        const std::vector<std::string> names{"p.png", "p.jpg", "p.webp", "p.bmp", "p.ppm", "p.pam"};
+        for (const std::string &name : names) {
+            std::vector<int> options;
+            if (name == "p.pam") options = {cv::IMWRITE_PAM_TUPLETYPE, cv::IMWRITE_PAM_FORMAT_RGB};
+            cv::imwrite((gDir / name).string(), colour, options);
+        }
+        // Orientation 6: stored 400 x 300, seen 300 x 400. Limits apply to what is seen.
+        writeBytes(gDir / "p-turned.jpg", withExif(".jpg", encode(".jpg", colour), 6, w, h, false));
+
+        const auto refused = [](const Run &r) { return r.code == 1 && contains(r.out, "\"error_code\": \"limit_exceeded\""); };
+        const auto accepted = [](const Run &r) { return !contains(r.out, "limit_exceeded") && !contains(r.out, "invalid_image"); };
+        const auto command = [](const std::string &verb, const std::string &in, const std::string &limit) {
+            return verb + " --in " + in + (verb == "embed" ? " --out p-out.png --overwrite --msg-block m" : "") + " " + limit +
+                " --json";
+        };
+        for (const std::string &name : names) {
+            for (const std::string verb : {"info", "embed", "extract", "verify"}) {
+                const std::string label = verb + " " + name;
+                check(refused(rse(command(verb, name, "--max-pixels 119999"))), label + ": refused one pixel over");
+                check(accepted(rse(command(verb, name, "--max-pixels 120000"))), label + ": accepted at the limit");
+                check(accepted(rse(command(verb, name, "--max-pixels 120001"))), label + ": accepted under the limit");
+            }
+        }
+        check(refused(rse("info --in p.png --max-width 399 --json")) && accepted(rse("info --in p.png --max-width 400 --json")) &&
+                  refused(rse("info --in p.png --max-height 299 --json")) &&
+                  accepted(rse("info --in p.png --max-height 300 --json")),
+              "width and height limits at their boundaries");
+        check(refused(rse("info --in p-turned.jpg --max-width 299 --json")) &&
+                  accepted(rse("info --in p-turned.jpg --max-width 300 --json")) &&
+                  refused(rse("info --in p-turned.jpg --max-height 399 --json")) &&
+                  accepted(rse("info --in p-turned.jpg --max-height 400 --json")),
+              "limits apply to the picture as it is seen");
+
+        // Refused from the header: the pixel data is missing or unreadable, so a decoder could not have got this far.
+        const std::string png = readBytes(gDir / "p.png");
+        writeBytes(gDir / "p-cut.png", png.substr(0, 60));
+        writeBytes(gDir / "p-cut.jpg", readBytes(gDir / "p.jpg").substr(0, 400));
+        writeBytes(gDir / "p-cut.bmp", readBytes(gDir / "p.bmp").substr(0, 60));
+        writeBytes(gDir / "p-cut.ppm", readBytes(gDir / "p.ppm").substr(0, 30));
+        writeBytes(gDir / "p-huge.png", handPng(100000, 100000, 8, 2, "x"));
+        for (const std::string name : {"p-cut.png", "p-cut.bmp", "p-cut.ppm", "p-huge.png"}) {
+            check(refused(rse("extract --in " + name + " --max-pixels 1000 --json")),
+                  name + ": over the limit without decoding");
+        }
+        check(refused(rse("extract --in p-cut.jpg --max-pixels 1000 --json")), "cut JPEG: over the limit without decoding");
+        check(contains(rse("extract --in p-cut.png --max-pixels 120000 --json").out, "invalid_image"),
+              "the same cut file within the limit is refused by the decoder");
+        check(contains(rse("info --in p-huge.png --json").out, "\"error_code\": \"image_too_large\""),
+              "without a limit the decoder's own refusal is as before");
+        check(refused(shell("OPENCV_IO_MAX_IMAGE_PIXELS=1000000000000 " + quote(gBinary) +
+                            " info --in p-huge.png --max-pixels 1000 --json")),
+              "the limit does not depend on the decoder's environment setting");
+        const Run human = rse("embed --in p-huge.png --out p-huge-out.png --msg-block m --max-pixels 1000");
+        check(human.code == 1 && contains(human.err, "Set by") && contains(human.err, "10,000,000,000 pixels") &&
+                  !fs::exists(gDir / "p-huge-out.png"),
+              "the diagnostic gives the size and the flag", human.err);
+
+        // With a limit set, a header without a usable size is not decoded.
+        writeBytes(gDir / "p-nosize.ppm", "P6\nabc\n");
+        const Run nosize = rse("info --in p-nosize.ppm --max-pixels 1000");
+        check(nosize.code == 1 && contains(nosize.err, "not a readable image") &&
+                  contains(nosize.err, "size limit could not be checked. Nothing was decoded."),
+              "an unreadable header with a limit says so", nosize.err);
+        const Run nolimit = rse("info --in p-nosize.ppm");
+        check(nolimit.code == 1 && contains(nolimit.err, "not a readable image") && !contains(nolimit.err, "size limit"),
+              "without a limit the diagnostic is as before", nolimit.err);
+        writeBytes(gDir / "p-text.png", "plain text that is long enough to be looked at by every one of the readers");
+        check(contains(rse("info --in p-text.png --max-pixels 10 --json").out, "invalid_image"),
+              "a file that is no image stays invalid_image with a limit");
+        check(contains(rse("info --in p-absent.png --max-pixels 10 --json").out, "input_not_found"),
+              "a missing file is still reported as missing");
+
+        // Representations the CLI does not handle are refused from the header, with the messages used before.
+        cv::Mat deep;
+        picture(600, 500).convertTo(deep, CV_16U, 257);
+        cv::imwrite((gDir / "p-deep.png").string(), deep);
+        writeBytes(gDir / "p-deep-cut.png", readBytes(gDir / "p-deep.png").substr(0, 60));
+        writeBytes(gDir / "p-ga.pam", "P7\nWIDTH 600\nHEIGHT 500\nDEPTH 2\nMAXVAL 255\nENDHDR\n");
+        for (const std::string name : {"p-deep.png", "p-deep-cut.png"}) {
+            const Run e = rse("embed --in " + name + " --out p-deep-out.png --msg-block m --json");
+            check(contains(e.out, "\"error_code\": \"invalid_image\"") &&
+                      contains(e.out, "unsupported image format (8-bit grayscale, color or color with alpha only)"),
+                  name + ": embed refuses 16-bit input", e.out);
+            for (const std::string verb : {"extract", "verify"}) {
+                const Run r = rse(verb + " --in " + name + " --json");
+                check(contains(r.out, "\"error_code\": \"invalid_image\"") && contains(r.out, "unsupported image format"),
+                      name + ": " + verb + " refuses 16-bit input", r.out);
+            }
+        }
+        check(contains(rse("extract --in p-deep.png --max-pixels 10 --json").out, "limit_exceeded"),
+              "a limit speaks before the sample depth");
+        check(contains(rse("embed --in p-deep.png --out p-deep-out.png --msg-block " + std::string(3000, 'x') + " --json").out,
+                       "invalid_image"),
+              "what the picture is comes before how long a message it could hold");
+        check(contains(rse("embed --in p-deep.png --out p-deep-out.png --msg-block long --max-message-bytes 3 --json").out,
+                       "limit_exceeded"),
+              "the message limit that was set still comes first");
+        check(rse("info --in p-deep.png --json").code == 0, "info still describes a 16-bit picture");
+
+        // In a workflow every source is checked before it is decoded; earlier outputs stay.
+        const fs::path dir = gDir / "pflow";
+        fs::create_directories(dir);
+        cv::imwrite((dir / "small.png").string(), picture(320, 240));
+        cv::imwrite((dir / "large.png").string(), picture(640, 480));
+        writeBytes(dir / "large-cut.png", readBytes(dir / "large.png").substr(0, 60));
+        const auto step = [](const std::string &in, const std::string &out) {
+            return "embed {\n  in: \"" + in + "\"\n  out: \"" + out + "\"\n  msg_block: \"m\"\n  max_pixels: 100000\n}\n";
+        };
+        writeBytes(dir / "limit.rsx", step("pflow/small.png", "pflow/one.png") + step("pflow/large-cut.png", "pflow/two.png"));
+        const Run flow = rse("run pflow/limit.rsx");
+        check(flow.code == 1 && contains(flow.err, "max-pixels") && fs::exists(dir / "one.png") && !fs::exists(dir / "two.png"),
+              "workflow applies the limit before decoding and keeps earlier outputs", flow.out + flow.err);
+        const Run dry = rse("run pflow/limit.rsx --dry-run --overwrite");
+        check(dry.code == 0, "dry run does not inspect source pictures", dry.out + dry.err);
+
+        // What the header said no longer applies if the file is not the one that was read.
+        cli::ImageInspection header = cli::inspectImage((gDir / "p.png").string());
+        check(cli::loadOrientedImage(header).status == cli::ImageLoadStatus::Ok, "an inspected picture loads");
+        cli::ImageInspection wrong = header;
+        wrong.source.size = cli::ImageSize{10, 10};
+        check(cli::loadOrientedImage(wrong).status == cli::ImageLoadStatus::Inconsistent &&
+                  cli::loadOrientedImage(wrong).image.empty(),
+              "a picture of another size than its header is not used");
+        // Same picture size, so only the file's own length or time can show that it was written again.
+        const fs::path again = gDir / "p.png";
+        std::ofstream(again, std::ios::binary | std::ios::app) << 'x'; // the decoder ignores what follows the picture
+        fs::last_write_time(again, header.modified);
+        check(cli::loadOrientedImage(header).status == cli::ImageLoadStatus::Inconsistent,
+              "a file whose length changed after inspection is not used");
+        header = cli::inspectImage(again.string());
+        fs::last_write_time(again, header.modified + std::chrono::seconds(5));
+        check(cli::loadOrientedImage(header).status == cli::ImageLoadStatus::Inconsistent,
+              "a file written again after inspection is not used");
+        check(noTemporaryFiles(gDir), "no temporary files after preflight tests");
+    }
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1267,6 +2214,11 @@ int main(int argc, char **argv) {
     testFileSafety();
     testIncompleteJpeg();
     testWorkflows();
+    testHeaderInspection();
+    testPreflight();
+    testUnsupportedPixels();
+    testOs2Bmp();
+    testBmpMasks();
 
     fs::remove_all(gDir);
     std::cout << "cli integrity: " << (gChecks - gFailures) << "/" << gChecks << " checks passed\n";

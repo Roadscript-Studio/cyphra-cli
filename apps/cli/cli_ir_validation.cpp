@@ -191,10 +191,8 @@ namespace roadscript::cli {
         return 0;
     }
 
-    int checkImageGuardrails(const cv::Mat &image, const CommandIR &command) {
+    int checkImageGuardrails(long long width, long long height, const CommandIR &command) {
         const CommonOptions &options = command.options;
-        const long long width = static_cast<long long>(image.cols);
-        const long long height = static_cast<long long>(image.rows);
         const auto reason = [](const std::string &what, const std::string &flag, long long actual, long long limit) {
             return what + " exceeds " + flag + " (" + std::to_string(actual) + ", limit " + std::to_string(limit) +
                    ").";

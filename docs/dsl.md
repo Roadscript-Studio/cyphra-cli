@@ -39,7 +39,7 @@ Run a workflow:
 ```
 
 Use `--dry-run` before a real run when a workflow writes files or expands
-`glob(...)` loops. A dry run also checks the output format of every `embed` step it plans, and fails if one is unsupported; it goes on to check the remaining steps. It does not read pictures or encode anything, and a step in a branch not taken, or in a loop that matches no file yet, is not checked (the summary counts them).
+`glob(...)` loops. A dry run also checks the output format of every `embed` step it plans, and fails if one is unsupported; it goes on to check the remaining steps. It does not read pictures or encode anything. Size limits (`max_pixels`, `max_width`, `max_height`) are therefore checked only in a real run, for each source just before it is decoded. A step in a branch not taken, or in a loop that matches no file yet, is not checked (the summary counts them).
 
 `msg_block` may also be written `message`, like the `--message` flag.
 
