@@ -4,19 +4,27 @@
 #include "apps/cli/cli_file_safety.hpp"
 #include "apps/cli/cli_image_io.hpp"
 #include "apps/cli/cli_report.hpp"
+#include "apps/cli/cli_snr.hpp"
 #include "apps/cli/cli_text_safety.hpp"
+
+#include "roadscript/watermark/core.hpp"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <sys/stat.h>
@@ -251,6 +259,95 @@ namespace {
         check(contains(mosaicRead.out, "\"decoded_message\": \"mosaic-message\""), "Mosaic payload", mosaicRead.out);
 
         check(noTemporaryFiles(gDir), "no temporary files after verification tests");
+    }
+
+    // --- signal-to-noise figure ----------------------------------------------------------------------------------------
+
+    cv::Mat threeChannels(const cv::Mat &image) {
+        if (image.channels() == 3) return image;
+        cv::Mat out;
+        cv::cvtColor(image, out, image.channels() == 4 ? cv::COLOR_BGRA2BGR : cv::COLOR_GRAY2BGR);
+        return out;
+    }
+
+    // The CLI computes the figure from the pixels in place. The Engine's function, on 3-channel copies, is the reference.
+    void checkSignalToNoise(const cv::Mat &original, const cv::Mat &marked, const std::string &what) {
+        const double expected = roadscript::watermark::SNRRatio(threeChannels(original), threeChannels(marked));
+        const double actual = cli::signalToNoiseDb(original, marked);
+        // OpenCV sums large images in pieces, which can move the reference by a few units in the last place.
+        const bool same = std::isfinite(expected) ? std::abs(expected - actual) <= 1e-12 : expected == actual;
+        check(same, "signal-to-noise " + what, std::to_string(expected) + " != " + std::to_string(actual));
+    }
+
+    void testSignalToNoise() {
+        cv::RNG rng(0x5eed);
+        const auto random = [&rng](int width, int height, int type) {
+            cv::Mat image(height, width, type);
+            rng.fill(image, cv::RNG::UNIFORM, 0, 256);
+            return image;
+        };
+
+        for (const cv::Size size : {cv::Size(1, 1), cv::Size(8, 8), cv::Size(63, 65), cv::Size(1001, 999),
+                                    cv::Size(1, 4097), cv::Size(70001, 2)}) {
+            for (const int originalType : {CV_8UC1, CV_8UC3, CV_8UC4}) {
+                for (const int markedType : {CV_8UC3, CV_8UC4}) {
+                    checkSignalToNoise(random(size.width, size.height, originalType),
+                                       random(size.width, size.height, markedType),
+                                       std::to_string(size.width) + "x" + std::to_string(size.height) + " types " +
+                                           std::to_string(originalType) + "/" + std::to_string(markedType));
+                }
+            }
+        }
+
+        const cv::Mat image = random(513, 257, CV_8UC3);
+        cv::Mat nudged = image.clone();
+        nudged.at<cv::Vec3b>(256, 512)[2] ^= 1;
+        checkSignalToNoise(image, nudged, "of one value off by one in the last pixel");
+        checkSignalToNoise(image(cv::Rect(3, 5, 301, 199)), nudged(cv::Rect(7, 11, 301, 199)), "of regions of larger images");
+
+        const double infinity = std::numeric_limits<double>::infinity();
+        const cv::Mat black(4, 66052, CV_8UC3, cv::Scalar::all(0)), white(4, 66052, CV_8UC3, cv::Scalar::all(255));
+        check(cli::signalToNoiseDb(image, image) == infinity, "identical images give infinity");
+        check(cli::signalToNoiseDb(black, black) == infinity, "no signal and no noise give infinity");
+        check(cli::signalToNoiseDb(black, white) == -infinity, "noise without signal gives minus infinity");
+        // Rows this wide overflow 32-bit sums unless they are accumulated in parts.
+        check(cli::signalToNoiseDb(white, black) == 0.0, "very wide rows of the largest difference");
+
+        const auto refused = [](const cv::Mat &a, const cv::Mat &b) {
+            try {
+                cli::signalToNoiseDb(a, b);
+            } catch (const std::runtime_error &) {
+                return true;
+            }
+            return false;
+        };
+        const cv::Mat small(8, 8, CV_8UC3, cv::Scalar::all(1));
+        check(refused({}, small), "empty image refused");
+        check(refused(small, cv::Mat(8, 9, CV_8UC3, cv::Scalar::all(1))), "size mismatch refused");
+        check(refused(small, cv::Mat(8, 8, CV_16UC3, cv::Scalar::all(1))), "16-bit image refused");
+        check(refused(cv::Mat(8, 8, CV_8UC2, cv::Scalar::all(1)), small), "two channels refused");
+
+        // The figure reported by `embed` for each kind of input matches the files. PNG keeps the marked pixels exactly.
+        cv::Mat gray, translucent;
+        cv::cvtColor(picture(640, 480), gray, cv::COLOR_BGR2GRAY);
+        cv::cvtColor(picture(640, 480), translucent, cv::COLOR_BGR2BGRA);
+        translucent.colRange(0, 320).forEach<cv::Vec4b>([](cv::Vec4b &pixel, const int *) { pixel[3] = 90; });
+        const std::array<std::pair<const char *, cv::Mat>, 3> inputs{
+            {{"gray", gray}, {"color", picture(640, 480)}, {"alpha", translucent}}};
+        for (const auto &[name, input] : inputs) {
+            const std::string source = std::string("snr-") + name + ".png";
+            const std::string output = std::string("snr-") + name + "-marked.png";
+            cv::imwrite((gDir / source).string(), input);
+            const Run embed = rse("embed --in " + source + " --out " + output + " --msg-block snr --json");
+            const cv::Mat marked = cv::imread((gDir / output).string(), cv::IMREAD_UNCHANGED);
+            char expected[64] = "";
+            if (!marked.empty()) {
+                std::snprintf(expected, sizeof expected, "\"snr\": %.2f",
+                              roadscript::watermark::SNRRatio(threeChannels(input), threeChannels(marked)));
+            }
+            check(embed.code == 0 && !marked.empty() && contains(embed.out, expected),
+                  std::string("reported signal-to-noise of a ") + name + " input", embed.out + embed.err + expected);
+        }
     }
 
     // --- orientation ---------------------------------------------------------------------------------------------------
@@ -666,6 +763,7 @@ int main(int argc, char **argv) {
     fs::remove_all(gDir);
     fs::create_directories(gDir);
 
+    testSignalToNoise();
     testVerification();
     testOrientation();
     testPresentationFormats();

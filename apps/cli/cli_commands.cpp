@@ -10,6 +10,7 @@
 #include "cli_parse.hpp"
 #include "cli_print.hpp"
 #include "cli_report.hpp"
+#include "cli_snr.hpp"
 #include "cli_text_safety.hpp"
 
 #include "roadscript/watermark/api.hpp"
@@ -616,7 +617,7 @@ namespace roadscript::cli {
 
             Stages stages(options);
             stages.reading(fileSizeOrZero(options.inputPath));
-            const LoadedImage loaded = loadOrientedImage(options.inputPath);
+            LoadedImage loaded = loadOrientedImage(options.inputPath);
             if (loaded.status != ImageLoadStatus::Ok) {
                 return reportLoadFailure(
                     options.json,
@@ -681,7 +682,11 @@ namespace roadscript::cli {
                 );
             }
 
-            const double snr = roadscript::watermark::SNRRatio(ensureBGR(inputImage), ensureBGR(outputBGRA));
+            const double snr = signalToNoiseDb(inputImage, outputBGRA);
+            // Nothing below reads the input pixels. Freeing them here keeps them out of the memory that
+            // encoding and verification need. outputBGRA is freed as soon as it has been written out.
+            inputBGRA.release();
+            loaded.image.release();
             const double embedTimeMs =
                 std::chrono::duration<double, std::milli>(embedEnd - embedStart).count();
             const std::string embedLayout =

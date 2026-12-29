@@ -17,6 +17,7 @@ set(RSE_CLI_SOURCES
     cli_parse.cpp
     cli_print.cpp
     cli_report.cpp
+    cli_snr.cpp
     main.cpp
 )
 
