@@ -64,6 +64,10 @@ code rather than on the text of `error`.
 
 `unsupported_output_format` means that `--out` does not name a format `embed` writes. `output_encoding_failed` means that the format is supported but its encoder could not encode this picture, for example because a side is longer than the format allows. Earlier source versions reported the second case as `unsupported_output_format`, so a script that matched that code for both needs both now. A failure for lack of memory is `out_of_memory`.
 
+`image_too_large` also covers a PNG input longer than 1,000,000 pixels on a side, which earlier source versions reported as `invalid_image`.
+
+Two codes mean that nothing was attempted. `confirmation_required`: the picture is over a preferred resolution or memory budget, and `--allow-large-image` would permit it. `resource_refused`: the computer should not be asked to do this, and no option changes that. `--json` never asks a question, and resource notes go to standard error. `config show --json` also reports `classic_preferred_pixels`, `mosaic_preferred_pixels` and `preferred_memory_percent`. See [Resource limits](quickstart.md#resource-limits).
+
 An image over `--max-pixels`, `--max-width` or `--max-height` is reported as `limit_exceeded` from its header, before it is decoded. A file that is over a limit and also damaged further on therefore gives `limit_exceeded`, where earlier source versions gave `invalid_image`.
 
 The [quick start](quickstart.md#behaviour-you-can-rely-on) lists all the codes.
@@ -99,6 +103,8 @@ The CLI also exposes the Roadscript workflow runtime:
 ```
 
 A real run does not replace existing files unless the step says `overwrite: true` or the run is given `--overwrite`.
+
+A workflow never asks a question. A step whose picture is over a preferred resolution or memory budget fails unless the run is given `--allow-large-image`. A dry run reads no pictures, so it says nothing about resources.
 
 See [DSL Reference](dsl.md) for workflow syntax and limitations.
 

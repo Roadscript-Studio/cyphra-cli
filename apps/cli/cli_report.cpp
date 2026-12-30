@@ -43,6 +43,22 @@ namespace roadscript::cli {
         return bytes < 1'000'000'000 ? oneDecimal(size / 1e6, "MB") : oneDecimal(size / 1e9, "GB");
     }
 
+    std::string formatMemorySize(std::uint64_t bytes) {
+        constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
+        constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
+        char text[48];
+        if (bytes < 1000 * kMiB) {
+            const std::uint64_t mebibytes = bytes / kMiB + (bytes % kMiB != 0 ? 1 : 0);
+            std::snprintf(text, sizeof text, "%llu MiB", static_cast<unsigned long long>((mebibytes + 9) / 10 * 10));
+        } else {
+            // Rounded up to a tenth, so that a figure is never given as smaller than it is.
+            const std::uint64_t tenths = bytes / kGiB * 10 + (bytes % kGiB * 10 + kGiB - 1) / kGiB;
+            std::snprintf(text, sizeof text, "%llu.%llu GiB", static_cast<unsigned long long>(tenths / 10),
+                          static_cast<unsigned long long>(tenths % 10));
+        }
+        return text;
+    }
+
     std::string formatMegapixels(long long pixels) {
         if (pixels > 0 && pixels < 5'000) {
             return "<0.01 MP";

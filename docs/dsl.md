@@ -43,6 +43,10 @@ Use `--dry-run` before a real run when a workflow writes files or expands
 
 `msg_block` may also be written `message`, like the `--message` flag.
 
+## Large images
+
+Resource limits apply to each step when it runs, and a workflow never asks a question. `rse run --allow-large-image` permits steps to go past the preferred resolution and memory budget; there is no step field for this. `--no-resource-notices` applies to every step. See [Resource limits](quickstart.md#resource-limits).
+
 ## Replacing files
 
 A step does not replace a file that already exists. Allow it for one step with

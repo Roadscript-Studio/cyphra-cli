@@ -10,6 +10,7 @@ set(RSE_CLI_SOURCES
     cli_diagnostics.cpp
     cli_failure.cpp
     cli_file_safety.cpp
+    cli_image_encode.cpp
     cli_image_inspect.cpp
     cli_image_io.cpp
     cli_text_safety.cpp
@@ -18,6 +19,9 @@ set(RSE_CLI_SOURCES
     cli_parse.cpp
     cli_print.cpp
     cli_report.cpp
+    cli_resource_gate.cpp
+    cli_resource_policy.cpp
+    cli_system_memory.cpp
     cli_snr.cpp
     main.cpp
 )

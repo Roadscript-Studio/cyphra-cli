@@ -1,5 +1,8 @@
 #include "cli_print.hpp"
 
+#include "cli_report.hpp"
+#include "cli_resource_policy.hpp"
+#include "cli_system_memory.hpp"
 #include "cli_text_safety.hpp"
 
 #include <cstdlib>
@@ -482,6 +485,20 @@ namespace roadscript::cli {
         printKeyValue(out, "Step", 30);
         printKeyValue(out, "Layout", "center-ring");
         printKeyValue(out, "Color", "auto");
+        out << "\n";
+
+        printSectionHeader(out, "RESOURCE PREFERENCES");
+        printKeyValue(out, "Classic resolution",
+                      formatMegapixels(static_cast<long long>(resource::kClassicPreferredPixels)));
+        printKeyValue(out, "Mosaic resolution",
+                      formatMegapixels(static_cast<long long>(resource::kMosaicPreferredPixels)));
+        const SystemMemory memory = querySystemMemory();
+        std::string budget = std::to_string(resource::kPreferredMemoryPercent) + "% of installed memory";
+        if (memory.installedBytes) {
+            budget += " (" + formatMemorySize(resource::preferredBudgetBytes(*memory.installedBytes)) + ")";
+        }
+        printKeyValue(out, "Memory budget", budget);
+        printKeyValue(out, "Beyond these", "--allow-large-image, for one command");
         out << "\n";
 
         printSectionHeader(out, "CONFIGURATION SOURCE");

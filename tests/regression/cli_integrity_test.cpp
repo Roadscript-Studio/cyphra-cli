@@ -2,6 +2,7 @@
 // and path collisions. Runs the `rse` binary next to this test (or the path in RSE_BIN) on synthetic images.
 
 #include "apps/cli/cli_file_safety.hpp"
+#include "apps/cli/cli_image_encode.hpp"
 #include "apps/cli/cli_image_inspect.hpp"
 #include "apps/cli/cli_image_io.hpp"
 #include "apps/cli/cli_report.hpp"
@@ -1067,8 +1068,8 @@ namespace {
             check(r.code == 0, std::string("still written: ") + name, r.out + r.err);
         }
 
-        // A supported encoder that refuses the picture, after the watermark has been made: WebP holds at most 16383
-        // pixels a side and JPEG 65500.
+        // Formats whose side limit is known are refused before anything is processed: WebP holds at most 16383 pixels a
+        // side and JPEG 65500.
         cv::imwrite((dir / "wide-webp.png").string(), picture(16400, 64));
         cv::imwrite((dir / "wide-jpg.png").string(), picture(65504, 16));
         for (const auto &[source, extension] : {std::pair<std::string, std::string>{"wide-webp.png", ".webp"},
@@ -1086,6 +1087,43 @@ namespace {
                       contains(json.out, "could not be encoded as " + extension) && !contains(json.out, "\"verified\""),
                   extension + " encoder failure in JSON", json.out + json.err);
             check(readBytes(dir / out) == "previous contents", extension + " encoder failure keeps the old file");
+        }
+
+        // PNG holds at most 1,000,000 pixels on a side. That is refused before anything is decoded or embedded.
+        cv::imwrite((dir / "too-wide.bmp").string(), picture(1'000'001, 16));
+        cv::imwrite((dir / "widest.bmp").string(), picture(1'000'000, 16));
+        check(rse("embed --in files/widest.bmp --out files/widest.png --msg-block x").code == 0,
+              "the widest PNG is written");
+        check(rse("extract --in files/widest.png").code == 0, "and read back");
+        const std::string refused = "could not be encoded as .png: PNG files are written up to 1,000,000 pixels on a side";
+        const std::string tooWide =
+            "embed --in files/too-wide.bmp --out files/refused.png --msg-block x --no-resource-notices";
+        const Run absent = rse(tooWide + " --json");
+        check(absent.code == 1 && contains(absent.out, "\"status\": \"FAIL\"") &&
+                  contains(absent.out, "\"error_code\": \"output_encoding_failed\"") && contains(absent.out, refused) &&
+                  !contains(absent.out, "\"verified\""),
+              "a picture too wide for PNG is refused", absent.out + absent.err);
+        check(!contains(absent.err, "libpng"), "it is refused before the encoder is reached", absent.err);
+        check(!fs::exists(dir / "refused.png"), "nothing is published for it");
+        writeBytes(dir / "refused.png", "previous contents");
+        const Run kept = rse(tooWide + " --overwrite --allow-large-image");
+        check(kept.code == 1 && kept.out.empty() && contains(kept.err, refused) && contains(kept.err, ".bmp output"),
+              "permission does not change it, and BMP is suggested", kept.out + kept.err);
+        check(readBytes(dir / "refused.png") == "previous contents", "the old file is kept");
+        check(noTemporaryFiles(dir), "no temporary file is left");
+        check(rse("embed --in files/too-wide.bmp --out files/wide-out.bmp --msg-block x").code == 0,
+              "the same picture is written as BMP");
+
+        // The encoder's own refusal, where the CLI meets it: the check above matches what the library does.
+        {
+            std::vector<unsigned char> encoded;
+            check(cli::encodeImage(".png", picture(1'000'001, 16), {}, encoded) == cli::EncodeResult::Failed,
+                  "the PNG encoder refuses a wider picture");
+            check(cli::encodeImage(".png", picture(1'000'000, 16), {}, encoded) == cli::EncodeResult::Encoded &&
+                      !encoded.empty(),
+                  "and takes the widest");
+            check(cli::encodeImage(".png", picture(16, 1'000'001), {}, encoded) == cli::EncodeResult::Failed,
+                  "and refuses a taller one");
         }
 
         // A write that fails part way (file-size limit, standing in for a full disk).

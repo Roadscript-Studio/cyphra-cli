@@ -5,11 +5,13 @@
 #include "cli_dsl_runtime.hpp"
 #include "cli_failure.hpp"
 #include "cli_file_safety.hpp"
+#include "cli_image_encode.hpp"
 #include "cli_image_io.hpp"
 #include "cli_ir_validation.hpp"
 #include "cli_parse.hpp"
 #include "cli_print.hpp"
 #include "cli_report.hpp"
+#include "cli_resource_gate.hpp"
 #include "cli_snr.hpp"
 #include "cli_text_safety.hpp"
 
@@ -21,8 +23,8 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -95,12 +97,12 @@ namespace roadscript::cli {
         constexpr const char *kUnsupportedEmbedPixels =
             "unsupported image format (8-bit grayscale, color or color with alpha only)";
 
-        // The size limits, applied to what the header says, so that a picture over a limit is refused before any pixel
-        // buffer exists. They are applied again to the decoded picture. A picture whose size the header does not give
-        // cannot be checked first, so with a limit set it is not decoded. Returns 0 to go on.
-        int checkLimitsFromHeader(const ImageInspection &header, const CommandIR &command, const std::string &example) {
+        // What the header must give before anything is decoded: a size, without which neither the limits the user set
+        // nor the memory needed can be judged, and which the decoder needs too. The limits are applied to it here, so
+        // that a picture over a limit is refused before any pixel buffer exists. Returns 0 to go on.
+        int checkHeader(const ImageInspection &header, const CommandIR &command, const std::string &example) {
             const CommonOptions &options = command.options;
-            if (!header.readable || (!options.maxWidth && !options.maxHeight && !options.maxPixels)) {
+            if (!header.readable) {
                 return 0; // a file that cannot be opened is reported by the loader
             }
             if (const std::optional<ImageSize> size = header.orientedSize()) {
@@ -108,9 +110,10 @@ namespace roadscript::cli {
             }
             LoadedImage undecoded;
             undecoded.status = ImageLoadStatus::Undecodable;
+            const bool limited = options.maxWidth || options.maxHeight || options.maxPixels;
             return reportLoadFailure(
                 options.json, undecoded, options.inputPath, example,
-                header.format == ImageFormat::Unrecognized
+                header.format == ImageFormat::Unrecognized || !limited
                     ? std::string()
                     : "Its header does not give a usable size, so the size limit could not be checked. Nothing was "
                       "decoded.");
@@ -432,6 +435,21 @@ namespace roadscript::cli {
         constexpr const char *kMosaicTooLongNote =
             "Shorten the message, use a larger image, or use the default classic protocol.";
 
+        resource::Operation decodeOperation(const CommonOptions &options) {
+            if (roadscript::watermark::isMosaicProtocol(options.protocol)) {
+                return resource::Operation::MosaicDecode;
+            }
+            return options.enableStepSearch ? resource::Operation::ClassicSearch : resource::Operation::ClassicDecode;
+        }
+
+        // Whether `info` may have to try the embedding in memory, which is as costly as embedding: Mosaic with a
+        // message, for a picture `embed` would take. Whether the message could fit at all is for the plan to say.
+        bool mayTryEmbedding(const CommonOptions &options, const ImageInspection &header, bool incomplete) {
+            return options.hasMessage && !incomplete && header.orientedSize() &&
+                   !headerShowsUnsupportedPixels(header) &&
+                   roadscript::watermark::isMosaicProtocol(options.protocol);
+        }
+
         int cmdInfo(CommandIR &command, std::string_view argv0) {
             CommonOptions &options = command.options;
             if (resolveCommandKeySource(command) != 0 || validateCommandRequirements(command, argv0) != 0) {
@@ -441,16 +459,46 @@ namespace roadscript::cli {
             const bool incomplete = jpegIsIncomplete(options.inputPath);
             const std::string example = std::string(argv0) + " info --in photo.jpg";
             const ImageInspection header = inspectImage(options.inputPath);
-            if (checkLimitsFromHeader(header, command, example) != 0) {
+            if (checkHeader(header, command, example) != 0 ||
+                (options.hasMessage && checkMessageGuardrail(options.message, command) != 0)) {
                 return kExitFailure;
             }
-            const LoadedImage loaded = loadOrientedImage(header);
+            // The Engine's plan says whether there is anything to try. What it allocates grows with the picture, so a
+            // picture that could never be processed is refused before it. It is made once and used for the report too.
+            std::optional<roadscript::watermark::MosaicInfoPlan> planned;
+            bool trying = false;
+            if (mayTryEmbedding(options, header, incomplete)) {
+                if (const auto status = refuseImpossible(
+                        command, header,
+                        describeSituation(command, header, resource::Operation::Information, false))) {
+                    return *status;
+                }
+                const ImageSize size = *header.orientedSize();
+                planned = roadscript::watermark::planMosaicInfoExperimental(static_cast<int>(size.width),
+                                                                            static_cast<int>(size.height));
+                trying = planned->reason != "Mosaic is not included in this build" && planned->supported &&
+                         static_cast<unsigned long long>(options.message.size()) <=
+                             static_cast<unsigned long long>(planned->effectivePayloadBytes);
+            }
+            Admission admission;
+            if (const auto status = admitInput(
+                    command, header,
+                    describeSituation(command, header,
+                                      trying ? resource::Operation::MosaicEmbed : resource::Operation::Information,
+                                      trying),
+                    admission)) {
+                return *status;
+            }
+            const AdmittedImage admitted = loadAdmitted(command, header, admission);
+            const LoadedImage &loaded = admitted.loaded;
             if (loaded.status != ImageLoadStatus::Ok) {
                 return reportLoadFailure(options.json, loaded, options.inputPath, example);
             }
+            if (admitted.refused) {
+                return *admitted.refused;
+            }
             const cv::Mat &image = loaded.image;
-            if (checkImageGuardrails(image.cols, image.rows, command) != 0 ||
-                (options.hasMessage && checkMessageGuardrail(options.message, command) != 0)) {
+            if (checkImageGuardrails(image.cols, image.rows, command) != 0) {
                 return kExitFailure;
             }
             if (incomplete && !options.json) {
@@ -513,8 +561,12 @@ namespace roadscript::cli {
             }
 
             if (roadscript::watermark::isMosaicProtocol(options.protocol)) {
-                const auto plan =
-                    roadscript::watermark::planMosaicInfoExperimental(image.cols, image.rows);
+                const bool samePicture = planned &&
+                    header.orientedSize()->width == static_cast<std::uint32_t>(image.cols) &&
+                    header.orientedSize()->height == static_cast<std::uint32_t>(image.rows);
+                const auto plan = samePicture
+                    ? *planned
+                    : roadscript::watermark::planMosaicInfoExperimental(image.cols, image.rows);
                 // A Classic-only Engine build answers every plan with this reason.
                 const bool available = plan.reason != "Mosaic is not included in this build";
                 // The plan's byte count is an upper bound: smaller images hold less, and the Engine does not say how
@@ -671,7 +723,7 @@ namespace roadscript::cli {
         }
 
         int cmdEmbed(CommandIR &command, std::string_view argv0) {
-            const auto start = std::chrono::steady_clock::now();
+            auto start = std::chrono::steady_clock::now();
             CommonOptions &options = command.options;
             if (resolveCommandKeySource(command) != 0 || validateCommandRequirements(command, argv0) != 0) {
                 return kExitUsage;
@@ -705,12 +757,11 @@ namespace roadscript::cli {
             }
 
             Stages stages(options);
-            stages.reading(fileSizeOrZero(options.inputPath));
             const std::string example =
                 std::string(argv0) + " embed --in photo.jpg --out marked.png --message \"hello\"";
             const bool mosaic = roadscript::watermark::isMosaicProtocol(options.protocol);
             const ImageInspection header = inspectImage(options.inputPath);
-            if (checkLimitsFromHeader(header, command, example) != 0) {
+            if (checkHeader(header, command, example) != 0) {
                 return kExitFailure;
             }
             if (headerShowsUnsupportedPixels(header)) {
@@ -721,13 +772,50 @@ namespace roadscript::cli {
                 }
                 return reportFailure(options.json, error_code::kInvalidImage, kUnsupportedEmbedPixels);
             }
+            if (checkMessageGuardrail(options.message, command) != 0) {
+                return kExitFailure;
+            }
+            const resource::Situation situation = describeSituation(
+                command, header,
+                mosaic ? resource::Operation::MosaicEmbed : resource::Operation::ClassicEmbed, true);
+            // Before anyone is asked about the size of the picture, a message that cannot fit it is said. A picture
+            // that is refused without a question has nothing worked out for it.
+            if (!mosaic && resource::decide(situation).verdict == resource::Verdict::NeedsConfirmation &&
+                mayAskForConfirmation(options)) {
+                const int width = static_cast<int>(situation.image->width);
+                const int height = static_cast<int>(situation.image->height);
+                const ClassicCapacity planned = classicCapacity(width, height, usesKeyedShuffle(options.layout));
+                if (options.message.size() > static_cast<std::size_t>(planned.maxMessageBytes)) {
+                    return reportTooLong(options, options.message.size(), planned.maxMessageBytes, width, height);
+                }
+            }
+            // Likewise a picture too narrow for Mosaic: the Engine's own reason, not a question about its size.
+            if (mosaic && situation.image &&
+                std::min(situation.image->width, situation.image->height) <
+                    static_cast<std::uint64_t>(roadscript::watermark::MOSAIC_V2_MIN_SUPPORTED_DIMENSION) &&
+                resource::decide(situation).verdict == resource::Verdict::NeedsConfirmation) {
+                const auto plan = roadscript::watermark::planMosaicInfoExperimental(
+                    static_cast<int>(situation.image->width), static_cast<int>(situation.image->height));
+                if (!plan.supported) {
+                    return reportFailure(options.json, error_code::kProcessing, plan.reason);
+                }
+            }
+            Admission admission;
+            if (const auto status = admitInput(command, header, situation, admission)) {
+                return *status;
+            }
 
-            LoadedImage loaded = loadOrientedImage(header);
+            stages.reading(fileSizeOrZero(options.inputPath));
+            AdmittedImage admitted = loadAdmitted(command, header, admission);
+            LoadedImage &loaded = admitted.loaded;
             if (loaded.status != ImageLoadStatus::Ok) {
                 return reportLoadFailure(options.json, loaded, options.inputPath, example);
             }
-            if (checkImageGuardrails(loaded.image.cols, loaded.image.rows, command) != 0 ||
-                checkMessageGuardrail(options.message, command) != 0) {
+            if (admitted.refused) {
+                return *admitted.refused;
+            }
+            start += admission.waited; // time spent at a question is not processing time
+            if (checkImageGuardrails(loaded.image.cols, loaded.image.rows, command) != 0) {
                 return kExitFailure;
             }
             if (!pixelsSupported(loaded.image)) {
@@ -806,23 +894,11 @@ namespace roadscript::cli {
             cv::Mat marked = sourceHasAlpha ? outputBGRA : ensureBGR(outputBGRA);
             outputBGRA.release();
             std::vector<unsigned char> encoded;
-            bool encodedOk = false;
-            const std::vector<int> encodeOptions = encodingOptions(extension, leastAlpha);
-            // errno tells a refused allocation inside a codec library, which the failure hooks do not see, apart from a
-            // picture that the encoder cannot hold.
-            errno = 0;
-            try {
-                encodedOk = cv::imencode(extension, marked, encoded, encodeOptions);
-            } catch (const cv::Exception &e) {
-                if (e.code == cv::Error::StsNoMem || mentionsAllocationFailure(e.what())) {
-                    return reportOutOfMemory(options.json, "Nothing was written.");
-                }
-            }
-            const bool encodingSucceeded = encodedOk && !encoded.empty();
-            if (allocationFailed() || (!encodingSucceeded && errno == ENOMEM)) {
+            const EncodeResult encoding = encodeImage(extension, marked, encodingOptions(extension, leastAlpha), encoded);
+            if (encoding == EncodeResult::OutOfMemory) {
                 return reportOutOfMemory(options.json, "Nothing was written.");
             }
-            if (!encodingSucceeded) {
+            if (encoding == EncodeResult::Failed) {
                 return reportFailure(options.json, error_code::kEncodingFailed,
                                      saveFailure + " (the image could not be encoded as " + extension + ")");
             }
@@ -940,7 +1016,7 @@ namespace roadscript::cli {
         }
 
         int runDecodeLike(const std::string &labelPrefix, CommandIR &command, std::string_view argv0) {
-            const auto start = std::chrono::steady_clock::now();
+            auto start = std::chrono::steady_clock::now();
             const bool extracting = labelPrefix == "extract";
             CommonOptions &options = command.options;
             if (resolveCommandKeySource(command) != 0 || validateCommandRequirements(command, argv0) != 0) {
@@ -958,19 +1034,29 @@ namespace roadscript::cli {
             // An incomplete file is still read: a message recovered from it has passed its checksum.
             const bool incomplete = jpegIsIncomplete(options.inputPath);
             Stages stages(options);
-            stages.reading(fileSizeOrZero(options.inputPath));
             const std::string example = std::string(argv0) + " " + labelPrefix + " --in marked.png";
             const ImageInspection header = inspectImage(options.inputPath);
-            if (checkLimitsFromHeader(header, command, example) != 0) {
+            if (checkHeader(header, command, example) != 0) {
                 return kExitFailure;
             }
             if (headerShowsUnsupportedPixels(header)) {
                 return reportFailure(options.json, error_code::kInvalidImage, kUnsupportedPixels);
             }
-            const LoadedImage loaded = loadOrientedImage(header);
+            Admission admission;
+            if (const auto status = admitInput(
+                    command, header, describeSituation(command, header, decodeOperation(options), true), admission)) {
+                return *status;
+            }
+            stages.reading(fileSizeOrZero(options.inputPath));
+            const AdmittedImage admitted = loadAdmitted(command, header, admission);
+            const LoadedImage &loaded = admitted.loaded;
             if (loaded.status != ImageLoadStatus::Ok) {
                 return reportLoadFailure(options.json, loaded, options.inputPath, example);
             }
+            if (admitted.refused) {
+                return *admitted.refused;
+            }
+            start += admission.waited;
             const cv::Mat &inputImage = loaded.image;
             if (checkImageGuardrails(inputImage.cols, inputImage.rows, command) != 0) {
                 return kExitFailure;

@@ -24,6 +24,10 @@ namespace roadscript::cli {
         inline constexpr std::string_view kOutputExists = "output_exists";
         inline constexpr std::string_view kLimitExceeded = "limit_exceeded";
         inline constexpr std::string_view kIncompleteImage = "incomplete_image";
+        // Over a preferred limit: `--allow-large-image` permits it.
+        inline constexpr std::string_view kConfirmationRequired = "confirmation_required";
+        // Refused to protect the computer: nothing has run out, and no flag changes it.
+        inline constexpr std::string_view kResourceRefused = "resource_refused";
     } // namespace error_code
 
     // Exit statuses. 0 is success.

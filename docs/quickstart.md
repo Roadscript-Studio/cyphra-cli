@@ -98,7 +98,7 @@ rse run examples/classic_roundtrip.rsx
 rse run examples/batch_info.rsx
 ```
 
-`--dry-run` lists the steps without running them, and checks that each planned `embed` step names a supported output format; it exits with status 1 if one does not. It reads no pictures, so it does not tell whether a picture can be encoded or its message recovered. Conditions and `glob(...)` are judged against the files that exist at that moment, and the summary says when `embed` steps were therefore not checked. Size limits are applied to each source just before it is decoded, when the workflow runs; a dry run does not check them.
+`--dry-run` lists the steps without running them, and checks that each planned `embed` step names a supported output format; it exits with status 1 if one does not. It reads no pictures, so it does not tell whether a picture can be encoded or its message recovered. Conditions and `glob(...)` are judged against the files that exist at that moment, and the summary says when `embed` steps were therefore not checked. Size limits are applied to each source just before it is decoded, when the workflow runs; a dry run does not check them. Neither does it say whether a step will fit this computer (see [Resource limits](#resource-limits)).
 
 Running a workflow again refuses to replace the files it wrote before. Authorise that with `rse run <file> --overwrite`, or with `overwrite: true` on a step.
 
@@ -120,7 +120,8 @@ Things to know about images:
 * A 32-bit BMP that describes its colours with masks is read by those masks. With a 40- or 52-byte header, red, green and blue must each take one whole byte, in any order; other such layouts are refused as unreadable, and the remaining byte is not transparency. Earlier source versions ignored these masks, which could exchange colours, and read the remaining byte as alpha, which could make a picture fully transparent.
 * If the input has transparent or partly transparent pixels and the output format cannot keep them (`.jpg`), `embed` still succeeds, and warns on standard error, also with `--json`. The output is opaque.
 * `.webp` output keeps the colour under fully transparent pixels, which the watermark needs, so a picture with a large transparent area gives a larger file than tools that discard that colour.
-* A format's own limits still apply: a side longer than 16383 pixels does not fit in `.webp`, or longer than 65500 in `.jpg`. `embed` then fails with `output_encoding_failed` and writes nothing; use `.png`.
+* A format's own limits still apply to the output: at most 16383 pixels on a side in `.webp`, 65500 in `.jpg` and 1,000,000 in `.png`. `embed` then fails with `output_encoding_failed`, before decoding the picture, and writes nothing; use `.png`, or `.bmp` for a picture longer than 1,000,000 pixels on a side.
+* PNG files are also **read** only up to 1,000,000 pixels on a side; a longer one is refused with `image_too_large`. Other formats are read up to 1,048,576.
 * Metadata (EXIF, colour profile, other chunks) is **not** copied to the output.
 * EXIF orientation is applied when an image is read, so the output is upright and carries no orientation tag. Reported width and height are those of the upright picture.
 * `embed` checks every result: it writes a temporary file next to `--out`, recovers the message from that file, and only then puts it in place. If the check fails, nothing is written and any existing file is left as it was.
@@ -154,12 +155,78 @@ The experimental Mosaic protocol needs considerably more:
 | 12 MP (4000 × 3000) | about 0.9 s | about 0.85 GB | about 0.3 s | about 0.5 GB |
 | 24 MP (6000 × 4000) | about 2 s | about 1.7 GB | about 0.5 s | about 1.0 GB |
 
-The sizes listed are the sizes measured, not limits. Memory use is roughly proportional to the pixel count, and a workflow over images of different sizes can peak somewhat higher than its largest step (about a third higher in one test). If your computer has too little memory the operation fails; use `--max-pixels`, `--max-width` and `--max-height` to set limits you are comfortable with. A picture over a limit is refused before it is decoded.
+The sizes listed are the sizes measured, not limits. Memory use is roughly proportional to the pixel count, and a workflow over images of different sizes can peak somewhat higher than its largest step (about a third higher in one test). See [Resource limits](#resource-limits) for what `rse` does before starting on a large picture.
+
+## Resource limits
+
+Before a picture is decoded, `rse` takes its size from the header, estimates the memory the operation will need, and compares both with the limits below. The estimate is deliberately on the high side. It is not a guarantee: an operation that passes can still use more, or run out of memory and fail with `out_of_memory`.
+
+| Kind of limit | What it is | Can you go past it? |
+|---|---|---|
+| Technical | 1,048,576 pixels a side (PNG input 1,000,000) and 1,073,741,824 pixels in all; output 16383 pixels a side for `.webp`, 65500 for `.jpg`, 1,000,000 for `.png`; 8-bit pictures only for `embed`, `extract` and `verify` | No |
+| Your own | `--max-pixels`, `--max-width`, `--max-height` | No: change or leave out the option |
+| Protecting the computer | The estimate is more than the memory installed, or macOS reports critical memory pressure | No |
+| Preference | Classic 50 MP, Mosaic 25 MP, and a quarter of the installed memory | Yes: answer the question, or use `--allow-large-image` |
+
+The preferred resolutions are choices about when to ask first. They are neither the largest sizes that work nor sizes that have been measured: the measurements go to 48 MP, and to 24 MP for Mosaic. 1 MP is 1,000,000 pixels, and cameras often produce a little more than the figure they are sold under (8064 × 6048 is 48.8 MP; 5712 × 4284 is 24.5 MP), which the preferences leave room for. A picture within the preferred resolution still needs permission when its estimate is over the memory budget; on a computer with 8 GB, a Mosaic `embed` at 25 MP is.
+
+The estimate is a fixed 64 MiB plus this much for every pixel:
+
+| Operation | Bytes per pixel |
+|---|---|
+| `info` | 8 (16 for a 16-bit picture) |
+| `extract`, `verify` | 20 |
+| `extract`, `verify` with `--step-search` | 32 |
+| `embed` | 32 (56 for `.webp` output) |
+| Mosaic `extract`, `verify` | 64 |
+| Mosaic `embed`, and `info --message` when it tries the embedding | 96 |
+
+**Very wide pictures** need more with the default protocol, because it works on bands 64 rows high across the whole width. Over 32,768 pixels wide, the estimate adds, for each pixel of one band (the width × the height or 64, whichever is smaller), 48 bytes for `embed` and 24 for `extract` and `verify`. So a picture 1,000,000 × 48 is estimated at 80 bytes per pixel to embed instead of 32. Recovery also reads a picture turned on its side, so for `extract` and `verify` (and the check at the end of `embed`) a tall picture under 64 pixels wide is counted like a wide one. Pictures up to 32,768 pixels wide, apart from those tall narrow ones, are estimated by the table alone. These figures are above what was measured, on pictures up to 48 MP; they are not an upper bound for every shape. Mosaic has no such addition; its widest measured case was within its estimate.
+
+A WebP source adds its file size. Above 48 MP (24 MP for Mosaic, 12 MP for WebP output) the figure has not been checked against a measurement, and `rse` says so.
+
+The preferred resolution applies to `embed`, `extract`, `verify`, and to Mosaic `info --message` when it tries the embedding. Other uses of `info` are held only to the memory limits.
+
+Earlier source versions processed a picture of any size without asking. A script that handles pictures over a preference now fails with `confirmation_required` until it adds `--allow-large-image`.
+
+**Going past a preference.** At a terminal, `rse` shows the figures and asks `Continue? [y/N]`. Only `y` or `yes` continues. It never asks, and instead fails with `confirmation_required` and writes nothing, when:
+
+* standard input or standard error is not a terminal (piped input is never read as an answer; standard output may be redirected),
+* `--json` or `--non-interactive` is given,
+* the `CI` environment variable is set (other than to `0` or `false`),
+* it runs as a background job, or
+* it runs inside a workflow.
+
+`--allow-large-image` gives permission for one command. Nothing is saved: there is no configuration file, and `rse config show` lists the built-in preferences.
+
+```bash
+rse embed --in scan.png --out marked.png --message "hello" --allow-large-image
+```
+
+```bash
+rse extract --in marked.png --json --allow-large-image
+```
+
+```bash
+rse run batch.rsx --allow-large-image
+```
+
+To set a stricter limit of your own instead:
+
+```bash
+rse info --in scan.png --max-pixels 30000000
+```
+
+**Notes.** On standard error, `rse` notes when an operation is expected to use 1 GiB or more, when a large `.webp` output will be slow, when the system reports memory pressure, and when the installed memory cannot be read (8 GiB is then assumed). Notes never change the exit status. `--no-resource-notices` leaves them out; it does not remove errors, warnings or the question.
+
+**Mosaic `info` with a message.** To know whether there is anything to try, `rse` first works out the Mosaic plan for the picture, before it can ask. That takes memory in proportion to the picture, far less than processing it: about 10 MB at 54 MP and 140 MB at the technical ceiling. Pictures that cannot be processed at all are refused before it. When the message is too long for Mosaic, nothing is tried and nothing is asked.
+
+**Workflows.** Each step is judged when it runs, and the first step that fails stops the workflow; files that earlier steps wrote stay. `rse run --allow-large-image` permits every step to go past the preferences, and no more. Memory that the process still holds from earlier steps counts against the installed memory.
 
 ## Behaviour you can rely on
 
-* **Exit status:** `0` success; `1` the command was understood but did not succeed (unreadable input, message too long, output already exists, no watermark recovered, failed workflow step); `2` the command line or key was wrong and nothing was processed (unknown flag, missing, empty or invalid value, empty key or unset key variable). Ctrl-C ends the program by signal.
-* **Output streams:** results go to standard output; errors, warnings and progress go to standard error. With `--json`, success and failure are each one JSON object on standard output. A failure has `"status": "FAIL"`, an `error` and an `error_code`: `invalid_arguments`, `invalid_key`, `input_not_found`, `invalid_image`, `incomplete_image`, `image_too_large`, `limit_exceeded`, `insufficient_capacity`, `recovery_failed`, `verification_failed`, `output_exists`, `path_conflict`, `unsupported_output_format`, `output_encoding_failed`, `output_write_failed`, `out_of_memory`, `interrupted` or `processing_error`. `rse run` has no JSON mode.
+* **Exit status:** `0` success; `1` the command was understood but did not succeed (unreadable input, message too long, output already exists, no watermark recovered, a resource limit, failed workflow step); `2` the command line or key was wrong and nothing was processed (unknown flag, missing, empty or invalid value, empty key or unset key variable). Ctrl-C ends the program by signal.
+* **Output streams:** results go to standard output; errors, warnings and progress go to standard error. With `--json`, success and failure are each one JSON object on standard output. A failure has `"status": "FAIL"`, an `error` and an `error_code`: `invalid_arguments`, `invalid_key`, `input_not_found`, `invalid_image`, `incomplete_image`, `image_too_large`, `limit_exceeded`, `confirmation_required`, `resource_refused`, `insufficient_capacity`, `recovery_failed`, `verification_failed`, `output_exists`, `path_conflict`, `unsupported_output_format`, `output_encoding_failed`, `output_write_failed`, `out_of_memory`, `interrupted` or `processing_error`. `rse run` has no JSON mode.
 * **Progress:** for large images on a terminal, the stage being worked on is named. Nothing is added when output is redirected, with `--json`, or in workflows.
 * **Recovered text** is shown in its own section, every line marked with `|`, with control and text-direction characters written as `\u{XXXX}`. `--json` carries the exact message.
 * **Keys:** an empty key, key-file path or variable name is refused rather than treated as no key. Keys are used exactly as given (a key file's trailing line breaks are ignored) and are never printed.

@@ -28,6 +28,13 @@ def check(condition, what, context=""):
         print(f"[FAIL] {what}\n{context}", file=sys.stderr)
 
 
+def load_support(root, name):
+    spec = importlib.util.spec_from_file_location(name, root / f"tests/regression/support/{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def write_png(path, width, height, seed):
     """A smooth, textured 8-bit RGB picture, using only the standard library."""
     rows = bytearray()
@@ -50,6 +57,8 @@ def main():
         print("skipped: fault injection uses a macOS facility")
         return 0
     root, binary = Path(sys.argv[1]).resolve(), str(Path(sys.argv[2]).resolve())
+    needs = load_support(root, "allocator").Checks(check)
+    needs.use(binary)
     work = Path(tempfile.mkdtemp(prefix="rse-fault-"))
     try:
         library = work / "fault_inject.dylib"
@@ -160,16 +169,16 @@ def main():
                 result = json.loads(r.stdout)
             except ValueError:
                 result = {}
-            check(r.returncode == 1 and result.get("status") == "FAIL" and result.get("error_code") == "out_of_memory",
+            needs.allocator(r.returncode == 1 and result.get("status") == "FAIL" and result.get("error_code") == "out_of_memory",
                   f"{label}: JSON out_of_memory", detail)
-            check(out.read_bytes() == previous, f"{label}: previous output kept")
+            needs.allocator(out.read_bytes() == previous, f"{label}: previous output kept")
             h = run(arguments, fault)
             text = h.stdout + h.stderr
-            check(h.returncode == 1 and b"Error: Not enough memory" in h.stderr, f"{label}: human diagnostic", detail)
-            check(not any(said in text for said in (b"Extraction Result", b"Verification Result",
+            needs.allocator(h.returncode == 1 and b"Error: Not enough memory" in h.stderr, f"{label}: human diagnostic", detail)
+            needs.allocator(not any(said in text for said in (b"Extraction Result", b"Verification Result",
                                                     b"No recoverable watermark", b"no plausible header")),
                   f"{label}: not reported as a missing watermark", text.decode(errors="replace"))
-            check(out.read_bytes() == previous and not leftovers(), f"{label}: nothing written")
+            needs.allocator(out.read_bytes() == previous and not leftovers(), f"{label}: nothing written")
 
         for stage in ("load", "work", "encode", "readback"):
             expect_out_of_memory(replacing, f"nomem:{stage}", f"embed, memory lost at {stage}")
@@ -182,7 +191,7 @@ def main():
         # A debug artifact must not describe a search that never finished.
         debug = work / "debug.json"
         r = run(["extract", "--in", str(marked), "--debug-json", str(debug), "--json"], "nomem:work")
-        check(r.returncode == 1 and not debug.exists(), "no debug file from an aborted search")
+        needs.allocator(r.returncode == 1 and not debug.exists(), "no debug file from an aborted search")
 
         # Fail each large allocation in turn: every outcome is either a fully checked success or "out of memory".
         # A picture that only the step search can read, and only in one of the turned orientations; and one with no
@@ -242,6 +251,7 @@ def main():
             "embed masked BMP": ["embed", "--in", str(masked), "--out", "kept.png", "--overwrite", "--message", "m"],
             "info masked BMP": ["info", "--in", str(masked)],
         }.items():
+            needs.sweep(name)
             kept = work / arguments[arguments.index("--out") + 1] if "--out" in arguments else None
             report = work / "count.txt"
             run(arguments + ["--json"], "count", report)
@@ -253,8 +263,9 @@ def main():
                 r = run(arguments + ["--json"], f"nth:{n}")
                 if b'"error_code": "out_of_memory"' not in r.stdout or (kept and kept.read_bytes() != previous):
                     wrong.append((n, r.returncode, r.stdout[-200:]))
-            check(total > 0 and not wrong, f"{name}: every failed allocation is reported as out of memory", str(wrong[:3]))
-            check(not leftovers(), f"{name}: sweep leaves no temporary files")
+            needs.allocator(total > 0 and not wrong, f"{name}: every failed allocation is reported as out of memory",
+                            str(wrong[:3]))
+            needs.allocator(not leftovers(), f"{name}: sweep leaves no temporary files")
 
         # A file refused from its header never reaches the decoder: not one large buffer is asked for. The same file
         # within the limit does ask for them, so the count can tell the two apart.
@@ -278,12 +289,12 @@ def main():
         for command in ("info", "embed", "extract", "verify"):
             arguments = [command, "--in", str(big), "--json", *(outputs if command == "embed" else [])]
             count, said = large_allocations([*arguments, "--max-pixels", "1000000"])
-            check(count == 0 and b'"limit_exceeded"' in said, f"{command}: refused before any large buffer",
-                  f"{count} {said[-300:]}")
+            needs.allocator(count == 0, f"{command}: refused before any large buffer", f"{count} {said[-300:]}",
+                            otherwise=b'"limit_exceeded"' in said)
             check(not (work / "refused.png").exists(), f"{command}: a refused file leaves no output")
             count, said = large_allocations([*arguments, "--max-pixels", "3000000"])
-            check(count > 0 and b'"limit_exceeded"' not in said, f"{command}: decoded within the limit",
-                  f"{count} {said[-300:]}")
+            needs.allocator(count > 0, f"{command}: decoded within the limit", f"{count} {said[-300:]}",
+                            otherwise=b'"limit_exceeded"' not in said)
             (work / "refused.png").unlink(missing_ok=True)  # the accepted embed wrote it
         for name, arguments in {
             "embed": ["embed", *outputs], "keyed embed": ["embed", *outputs, "--key", "k"],
@@ -291,8 +302,8 @@ def main():
         }.items():
             count, said = large_allocations([*arguments, "--in", str(deep), "--json"])
             # Nothing that grows with the picture: neither its pixels nor the Engine's table of block positions.
-            check(count == 0 and b'"invalid_image"' in said, f"{name}: 16-bit refused without a large buffer",
-                  f"{count} {said[-300:]}")
+            needs.allocator(count == 0, f"{name}: 16-bit refused without a large buffer", f"{count} {said[-300:]}",
+                            otherwise=b'"invalid_image"' in said)
         check(not (work / "refused.png").exists(), "16-bit refusals write nothing")
 
         # Masks that cannot be followed are refused from the header. The same file with usable ones is decoded.
@@ -302,18 +313,18 @@ def main():
         for command in ("info", "embed", "extract", "verify"):
             arguments = [command, "--json", *(outputs if command == "embed" else [])]
             count, said = large_allocations([*arguments, "--in", str(unusable)])
-            check(count == 0 and b'"invalid_image"' in said, f"{command}: unusable masks, no large buffer",
-                  f"{count} {said[-300:]}")
+            needs.allocator(count == 0, f"{command}: unusable masks, no large buffer", f"{count} {said[-300:]}",
+                            otherwise=b'"invalid_image"' in said)
             count, said = large_allocations([*arguments, "--in", str(usable)])
-            check(count > 0, f"{command}: usable masks are decoded", f"{count} {said[-300:]}")
+            needs.allocator(count > 0, f"{command}: usable masks are decoded", f"{count} {said[-300:]}")
             (work / "refused.png").unlink(missing_ok=True)
 
         # `info` decodes such a picture to describe it. Only the JSON report gives figures worked out from its size.
         arguments = ["info", "--in", str(deep), "--message", "m"]
         on_screen, said = large_allocations(arguments)
         as_json, _ = large_allocations([*arguments, "--json"])
-        check(b"not suitable" in said and 0 < on_screen < as_json,
-              "info: no capacity worked out for a report that gives none", f"{on_screen} {as_json}")
+        needs.allocator(0 < on_screen < as_json, "info: no capacity worked out for a report that gives none",
+                        f"{on_screen} {as_json}", otherwise=b"not suitable" in said)
 
         sweeps = {
             "embed": replacing,
@@ -323,6 +334,7 @@ def main():
             "keyed miss": ["extract", "--in", str(source), "--key", "k"],
         }
         for name, arguments in sweeps.items():
+            needs.sweep(name)
             report = work / "count.txt"
             out.unlink(missing_ok=True)
             clean = run(arguments + ["--json"], "count", report)
@@ -355,11 +367,11 @@ def main():
                 elif name == "step search miss":
                     ok = False  # "no watermark" after a lost allocation would be a claim about a search that was cut short
                 check(ok, f"{name}, allocation {n}: misreported", r.stdout.decode(errors="replace"))
-            check(not leftovers(), f"{name}: sweep leaves no temporary files")
+            needs.allocator(not leftovers(), f"{name}: sweep leaves no temporary files")
             print(f"{name}: {total} large allocations, {tried} failed one at a time, {tolerated} absorbed")
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print(f"cli fault injection: {checks - len(failures)}/{checks} checks passed")
+    print(f"cli fault injection: {checks - len(failures)}/{checks} checks passed{needs.summary()}")
     return 1 if failures else 0
 
 

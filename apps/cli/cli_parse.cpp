@@ -24,7 +24,7 @@ namespace roadscript::cli {
             bool anyValue; // the value may itself look like a flag
         };
 
-        constexpr std::array<Flag, 24> kFlags{{
+        constexpr std::array<Flag, 27> kFlags{{
             {"--in", true, false},
             {"--out", true, false},
             {"--message", true, true},
@@ -43,6 +43,9 @@ namespace roadscript::cli {
             {"--max-height", true, false},
             {"--max-message-bytes", true, false},
             {"--overwrite", false, false},
+            {"--allow-large-image", false, false},
+            {"--no-resource-notices", false, false},
+            {"--non-interactive", false, false},
             {"--dry-run", false, false},
             {"--json", false, false},
             {"--color", true, false},
@@ -251,6 +254,12 @@ namespace roadscript::cli {
                 row("--json", "Machine-readable output");
                 row("--color <mode>", "auto, always, never");
             }
+            void resourceRows() const {
+                heading("RESOURCE OPTIONS");
+                row("--allow-large-image", "Go past the preferred resolution and memory budget");
+                row("--no-resource-notices", "Leave out notes about memory and time");
+                row("--non-interactive", "Never ask a question");
+            }
             void keyRows() const {
                 heading("KEY OPTIONS");
                 text("Optional. Use at most one.");
@@ -281,12 +290,16 @@ namespace roadscript::cli {
             help.row("--dry-run", "Show the planned steps without writing files");
             help.row("--overwrite", "Let steps replace files that already exist");
             help.row("--color <mode>", "auto, always, never");
+            help.row("--allow-large-image", "Let steps go past the preferred resolution and memory budget");
+            help.row("--no-resource-notices", "Leave out notes about memory and time");
+            help.row("--non-interactive", "Accepted for scripts: a workflow never asks");
             help.heading("EXAMPLES");
             help.line("run examples/classic_roundtrip.rsx --dry-run");
             help.line("run examples/classic_roundtrip.rsx --overwrite");
             out << "\n";
             help.note("A step may also say `overwrite: true`. Inputs, key files and the script are never replaced.");
-            help.note("Workflows have no JSON output.");
+            help.note("Workflows have no JSON output and never ask: a step over a preference fails.");
+            help.note("A dry run reads no pictures, so it does not say whether a step will fit this computer.");
         }
 
         void printConfigUsage(std::ostream &out, std::string_view argv0) {
@@ -373,6 +386,7 @@ namespace roadscript::cli {
                 help.heading("ADVANCED OPTIONS");
                 help.row("--layout <name>", "center-ring (default), keyed-shuffle (for a keyed watermark)");
                 help.limitRows(true);
+                help.resourceRows();
                 help.heading("EXPERIMENTAL");
                 help.row("--protocol mosaic", "Report Mosaic support for large images");
                 help.text("With --message, Mosaic tries the embedding in memory, which takes time and memory");
@@ -397,6 +411,7 @@ namespace roadscript::cli {
                 help.row("--layout <name>", "center-ring (default), keyed-shuffle (needs a key)");
                 help.row("--step <number>", "Embedding strength (default 30)");
                 help.limitRows(true);
+                help.resourceRows();
                 help.heading("EXPERIMENTAL");
                 help.row("--protocol mosaic", "Needs an image at least 1136 px on each side");
                 help.heading("EXAMPLES");
@@ -425,6 +440,7 @@ namespace roadscript::cli {
                 help.row("--step <number>", "Embedding strength used (default 30)");
                 help.row("--step-search", "Also try neighbouring step values");
                 help.limitRows(false);
+                help.resourceRows();
                 help.heading("EXPERIMENTAL");
                 help.row("--protocol mosaic", "Read a Mosaic watermark");
                 help.row("--debug-json <path>", "Write a Mosaic diagnostic file");
@@ -492,6 +508,9 @@ namespace roadscript::cli {
             return std::nullopt;
         }
 
+        const std::array<std::string_view, 3> kResourceFlags{
+            "--allow-large-image", "--no-resource-notices", "--non-interactive"};
+
         std::vector<std::string_view> supportedFlags(CommandKind kind) {
             std::vector<std::string_view> names{"--color"};
             if (kind == CommandKind::Version || kind == CommandKind::Doctor || kind == CommandKind::ConfigShow) {
@@ -503,6 +522,9 @@ namespace roadscript::cli {
                 if (field == CommandField::MsgBlock) {
                     names.push_back("--msg-block");
                 }
+            }
+            for (const std::string_view name : kResourceFlags) {
+                names.push_back(name);
             }
             return names;
         }
@@ -594,6 +616,12 @@ namespace roadscript::cli {
                     options.json = true;
                 } else if (name == "--overwrite") {
                     options.overwrite = true;
+                } else if (name == "--allow-large-image") {
+                    options.allowLargeImage = true;
+                } else if (name == "--no-resource-notices") {
+                    options.noResourceNotices = true;
+                } else if (name == "--non-interactive") {
+                    options.nonInteractive = true;
                 } else if (name == "--step-search") {
                     options.enableStepSearch = true;
                 } else if (name == "--in") {
@@ -791,6 +819,12 @@ namespace roadscript::cli {
                 result.options.dryRun = true;
             } else if (arg == "--overwrite") {
                 result.options.overwrite = true;
+            } else if (arg == "--allow-large-image") {
+                result.options.allowLargeImage = true;
+            } else if (arg == "--no-resource-notices") {
+                result.options.noResourceNotices = true;
+            } else if (arg == "--non-interactive") {
+                result.options.nonInteractive = true;
             } else if (arg == "--color") {
                 if (!takesNext(args, i)) {
                     return fail("--color requires a value.", "Supported color modes: auto, always, never.");
@@ -803,10 +837,12 @@ namespace roadscript::cli {
             } else if (arg == "--json") {
                 return fail("workflow JSON mode is not supported yet.", "Use direct commands with --json.");
             } else if (arg.size() > 1 && arg.front() == '-') {
-                const auto suggestion = closest(arg, {"--dry-run", "--overwrite", "--color"});
+                const auto suggestion = closest(arg, {"--dry-run", "--overwrite", "--color", "--allow-large-image",
+                                                      "--no-resource-notices", "--non-interactive"});
                 return fail("unknown run option: " + arg,
                             suggestion ? "Did you mean " + std::string(*suggestion) + "?"
-                                       : "Supported run options: --dry-run, --overwrite, --color.");
+                                       : "Supported run options: --dry-run, --overwrite, --color, "
+                                         "--allow-large-image, --no-resource-notices, --non-interactive.");
             } else if (result.options.scriptPath.empty() && !arg.empty()) {
                 result.options.scriptPath = arg;
             } else {

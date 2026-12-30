@@ -53,7 +53,7 @@ Status of the current source, as planned for the first release (v0.1.0).
 
 | Area | Status |
 |---|---|
-| `embed`, `extract`, `verify`, `info` with the default (Classic) protocol; keys via `--key`, `--key-file`, `--key-env`; `--layout`; `--step`, `--step-search`; `--overwrite`; `--json`; `version`, `doctor`, `config show` | **Stable** for v0.1 |
+| `embed`, `extract`, `verify`, `info` with the default (Classic) protocol; keys via `--key`, `--key-file`, `--key-env`; `--layout`; `--step`, `--step-search`; `--overwrite`; `--json`; `--allow-large-image`, `--no-resource-notices`, `--non-interactive`; `version`, `doctor`, `config show` | **Stable** for v0.1 |
 | Workflow DSL (`rse run`): `let`, explicit and `glob(...)` loops, `if exists(...)`, `--dry-run` | **Stable** for v0.1, within the documented v0.1 limits ([DSL reference](docs/dsl.md)) |
 | `--protocol mosaic`, `--debug-json`, `--debug-svg` | **Experimental**: may change or be removed; intended only for large images |
 | Terminal UI (`apps/tui`) | **Experimental prototype**, source only. It needs Node.js and a locally built `rse`, and is **not** part of the download |

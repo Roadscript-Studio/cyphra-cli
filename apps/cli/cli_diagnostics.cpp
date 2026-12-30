@@ -2,6 +2,7 @@
 
 #include "cli_failure.hpp"
 #include "cli_print.hpp"
+#include "cli_resource_policy.hpp"
 
 #include "roadscript/watermark/api.hpp"
 #include "roadscript/watermark/core.hpp"
@@ -156,6 +157,12 @@ namespace roadscript::cli {
             jsonFieldString(std::cout, first, "layout", "center-ring");
             jsonFieldString(std::cout, first, "color", "auto");
             jsonFieldString(std::cout, first, "source", "built-in defaults");
+            jsonFieldInt(std::cout, first, "classic_preferred_pixels",
+                         static_cast<int>(resource::kClassicPreferredPixels));
+            jsonFieldInt(std::cout, first, "mosaic_preferred_pixels",
+                         static_cast<int>(resource::kMosaicPreferredPixels));
+            jsonFieldInt(std::cout, first, "preferred_memory_percent",
+                         static_cast<int>(resource::kPreferredMemoryPercent));
             std::cout << "\n}\n";
             return 0;
         }

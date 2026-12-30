@@ -8,6 +8,8 @@
 
 // What the command handlers report: sizes in the units people know, message capacity, and which stage is running.
 namespace roadscript::cli {
+    // Memory in binary units, rounded up: "380 MiB", "1.6 GiB".
+    std::string formatMemorySize(std::uint64_t bytes);
     // Decimal units, as file managers show them.
     std::string formatFileSize(std::uintmax_t bytes);
     // "1.92 MP", "12 MP": at most two decimals, without trailing zeros.

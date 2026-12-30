@@ -50,5 +50,8 @@ namespace roadscript::cli {
         bool overwrite = false;         // --overwrite, or `overwrite: true` on a workflow step
         bool overwriteExisting = false; // `run --overwrite`: files that existed before the workflow started
         bool inWorkflow = false;
+        bool allowLargeImage = false;   // may go past the preferred resolution and memory budget, this time
+        bool noResourceNotices = false; // says nothing in passing about memory and time
+        bool nonInteractive = false;    // never asks a question
     };
 } // namespace roadscript::cli

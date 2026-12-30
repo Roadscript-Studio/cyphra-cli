@@ -456,6 +456,9 @@ namespace roadscript::cli {
                     }
                     command.options.overwriteExisting = context.options.overwrite;
                     command.options.inWorkflow = true;
+                    command.options.allowLargeImage = context.options.allowLargeImage;
+                    command.options.noResourceNotices = context.options.noResourceNotices;
+                    command.options.nonInteractive = context.options.nonInteractive;
                     if (context.options.dryRun) {
                         printSectionHeader(std::cout, "Workflow Step " + std::to_string(stepNumber));
                         printKeyValue(std::cout, "Source", spanPrefix(step.span));

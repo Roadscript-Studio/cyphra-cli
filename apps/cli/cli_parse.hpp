@@ -21,6 +21,9 @@ namespace roadscript::cli {
         std::string scriptPath;
         bool dryRun = false;
         bool overwrite = false;
+        bool allowLargeImage = false;
+        bool noResourceNotices = false;
+        bool nonInteractive = false;
         ColorMode colorMode = ColorMode::Auto;
     };
 
