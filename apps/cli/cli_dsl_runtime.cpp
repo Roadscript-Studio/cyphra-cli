@@ -63,6 +63,7 @@ namespace roadscript::cli {
                     return pathsReferToSameFile(path, written.path);
                 });
             }
+            int linearSteps = 0; // the number of steps of a workflow that has no loop or condition
         };
 
         using RuntimeBindings = std::map<std::string, std::string>;
@@ -456,6 +457,9 @@ namespace roadscript::cli {
                     }
                     command.options.overwriteExisting = context.options.overwrite;
                     command.options.inWorkflow = true;
+                    // The number of steps is said only when it is known: not under a loop or a condition.
+                    command.options.progressLabel = "Step " + std::to_string(stepNumber) +
+                        (context.linearSteps > 0 ? " of " + std::to_string(context.linearSteps) : std::string());
                     command.options.allowLargeImage = context.options.allowLargeImage;
                     command.options.noResourceNotices = context.options.noResourceNotices;
                     command.options.nonInteractive = context.options.nonInteractive;
@@ -699,6 +703,12 @@ namespace roadscript::cli {
             "Workflow JSON",
             workflowUsesJsonMode(lowered.plan.steps) ? "deferred" : "none"
         );
+
+        if (std::all_of(lowered.plan.steps.begin(), lowered.plan.steps.end(), [](const dsl::DslWorkflowStep &step) {
+                return step.kind == dsl::WorkflowStepKind::Command;
+            })) {
+            context.linearSteps = static_cast<int>(lowered.plan.steps.size());
+        }
 
         RuntimeBindings bindings;
         const int rc = executeWorkflowSteps(lowered.plan.steps, context, bindings, argv0);

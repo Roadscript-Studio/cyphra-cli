@@ -116,8 +116,13 @@ Things to know about images:
 
 * An alpha channel is kept, not added. A PNG, BMP or WebP made from an input without one has three colour channels (a grey-scale input is written in colour). An input has an alpha channel when it stores one, or when it marks a colour or grey value as transparent. PNG and BMP then keep it, opaque or not; `.webp` keeps it only when some pixel is not fully opaque.
 * A grey-scale PNG that marks one grey value as transparent keeps that transparency. The output stores it as an alpha channel.
+* A PNG transparency entry that is damaged or misplaced (wrong length, bad checksum, after the image data) is ignored, so those pixels are opaque. `embed` and `info` warn about it on standard error and carry on. Other damaged optional data is not reported.
 * A BMP with the old 12-byte OS/2 header keeps its colours. Earlier source versions read every such file as grey-scale.
-* A 32-bit BMP that describes its colours with masks is read by those masks. With a 40- or 52-byte header, red, green and blue must each take one whole byte, in any order; other such layouts are refused as unreadable, and the remaining byte is not transparency. Earlier source versions ignored these masks, which could exchange colours, and read the remaining byte as alpha, which could make a picture fully transparent.
+* A 32-bit BMP that describes its colours with masks is read by those masks.
+  * With a 40- or 52-byte header, red, green and blue must each take one whole byte, in any order, and the remaining byte is not transparency.
+  * With a longer header, every colour needs its own mask of adjoining bits, and no bit may be used twice, by colour or alpha.
+  * Other layouts are refused (`invalid_image`), because their colours would come out wrong.
+  * A file that declares no alpha mask has no alpha channel, so the output has three channels.
 * If the input has transparent or partly transparent pixels and the output format cannot keep them (`.jpg`), `embed` still succeeds, and warns on standard error, also with `--json`. The output is opaque.
 * `.webp` output keeps the colour under fully transparent pixels, which the watermark needs, so a picture with a large transparent area gives a larger file than tools that discard that colour.
 * A format's own limits still apply to the output: at most 16383 pixels on a side in `.webp`, 65500 in `.jpg` and 1,000,000 in `.png`. `embed` then fails with `output_encoding_failed`, before decoding the picture, and writes nothing; use `.png`, or `.bmp` for a picture longer than 1,000,000 pixels on a side.
@@ -217,6 +222,10 @@ To set a stricter limit of your own instead:
 rse info --in scan.png --max-pixels 30000000
 ```
 
+**While it runs.** The memory pressure is read again after a confirmation, after the picture is decoded and, for `embed`, before the output is encoded and before it is verified. If it has turned critical, the command stops there with `resource_refused` and writes nothing; no flag changes this. Nothing is checked after the output has been saved, and a step in progress is never cut off. Only the pressure level is read again: macOS has no reliable figure for how much memory could still be had, so none is used, and passing these checks does not guarantee that memory will not run out.
+
+**The file being read.** `rse` notes which file the name leads to, its size and when it was written and changed, before it reads the header. If any of these differ once the picture is decoded, nothing is processed (`invalid_image`). This catches a file replaced or rewritten in between, including one given back its old modification time. It does not lock the file: a change that is made and undone while the decoder is reading may go unnoticed.
+
 **Notes.** On standard error, `rse` notes when an operation is expected to use 1 GiB or more, when a large `.webp` output will be slow, when the system reports memory pressure, and when the installed memory cannot be read (8 GiB is then assumed). Notes never change the exit status. `--no-resource-notices` leaves them out; it does not remove errors, warnings or the question.
 
 **Mosaic `info` with a message.** To know whether there is anything to try, `rse` first works out the Mosaic plan for the picture, before it can ask. That takes memory in proportion to the picture, far less than processing it: about 10 MB at 54 MP and 140 MB at the technical ceiling. Pictures that cannot be processed at all are refused before it. When the message is too long for Mosaic, nothing is tried and nothing is asked.
@@ -225,9 +234,9 @@ rse info --in scan.png --max-pixels 30000000
 
 ## Behaviour you can rely on
 
-* **Exit status:** `0` success; `1` the command was understood but did not succeed (unreadable input, message too long, output already exists, no watermark recovered, a resource limit, failed workflow step); `2` the command line or key was wrong and nothing was processed (unknown flag, missing, empty or invalid value, empty key or unset key variable). Ctrl-C ends the program by signal.
+* **Exit status:** `0` success; `1` the command was understood but did not succeed (unreadable input, message too long, output already exists, no watermark recovered, a resource limit, failed workflow step); `2` the command line or key was wrong and nothing was processed (unknown flag, missing, empty or invalid value, empty key or unset key variable). Ctrl-C ends the program by signal, at once, whatever it is doing. An output is saved in one step, so an interrupt leaves either the complete, verified file or nothing: an existing file at that name is untouched and no temporary file stays. The message on standard error says which. In a workflow, files that earlier steps saved are kept.
 * **Output streams:** results go to standard output; errors, warnings and progress go to standard error. With `--json`, success and failure are each one JSON object on standard output. A failure has `"status": "FAIL"`, an `error` and an `error_code`: `invalid_arguments`, `invalid_key`, `input_not_found`, `invalid_image`, `incomplete_image`, `image_too_large`, `limit_exceeded`, `confirmation_required`, `resource_refused`, `insufficient_capacity`, `recovery_failed`, `verification_failed`, `output_exists`, `path_conflict`, `unsupported_output_format`, `output_encoding_failed`, `output_write_failed`, `out_of_memory`, `interrupted` or `processing_error`. `rse run` has no JSON mode.
-* **Progress:** for large images on a terminal, the stage being worked on is named. Nothing is added when output is redirected, with `--json`, or in workflows.
+* **Progress:** when standard error is a terminal, a command names the stage it is in: at once for a large image, otherwise after a second. A stage that goes on says so every ten seconds with the time taken. Workflows add the step number, and the number of steps when there is no loop or condition. These are plain lines, with no percentage or time estimate, because completion cannot be measured. Nothing is added when standard error is redirected, with `--json`, or in CI (`CI` set).
 * **Recovered text** is shown in its own section, every line marked with `|`, with control and text-direction characters written as `\u{XXXX}`. `--json` carries the exact message.
 * **Keys:** an empty key, key-file path or variable name is refused rather than treated as no key. Keys are used exactly as given (a key file's trailing line breaks are ignored) and are never printed.
 * **Error messages** name the problem and often suggest a corrected command line.

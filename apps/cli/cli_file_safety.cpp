@@ -28,6 +28,7 @@ namespace roadscript::cli {
         volatile std::sig_atomic_t gTemporaryActive = 0;
         volatile std::sig_atomic_t gPublished = 0;
         volatile std::sig_atomic_t gJsonMode = 0;
+        volatile std::sig_atomic_t gInWorkflow = 0;
 
         constexpr std::array<int, 4> kSignals{SIGINT, SIGTERM, SIGHUP, SIGXFSZ};
         std::array<struct sigaction, kSignals.size()> gPrevious{};
@@ -50,7 +51,9 @@ namespace roadscript::cli {
             if (gPublished) {
                 writeAll(STDERR_FILENO, "\nInterrupted after the output file had been saved.\n");
             } else {
-                writeAll(STDERR_FILENO, "\nInterrupted. No output was written; existing files were not changed.\n");
+                writeAll(STDERR_FILENO, gInWorkflow
+                    ? "\nInterrupted. The running step wrote no output; what earlier steps saved is kept.\n"
+                    : "\nInterrupted. No output was written; existing files were not changed.\n");
                 if (gJsonMode) {
                     writeAll(STDOUT_FILENO, "{\n  \"status\": \"FAIL\",\n  \"error_code\": \"interrupted\",\n"
                                             "  \"error\": \"interrupted before the output was saved\"\n}\n");
@@ -176,8 +179,9 @@ namespace roadscript::cli {
             (n >= 3 && h[0] == 'P' && h[1] >= '1' && h[1] <= '7' && std::isspace(h[2]) != 0) || hasImageExtension(path);
     }
 
-    InterruptGuard::InterruptGuard(bool jsonMode) {
+    InterruptGuard::InterruptGuard(bool jsonMode, bool inWorkflow) {
         gJsonMode = jsonMode ? 1 : 0;
+        gInWorkflow = inWorkflow ? 1 : 0;
         gPublished = 0;
         for (std::size_t i = 0; i < kSignals.size(); ++i) {
             struct sigaction current{};

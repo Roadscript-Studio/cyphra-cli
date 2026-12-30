@@ -4,6 +4,14 @@
 
 #include "roadscript/watermark/api.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -164,28 +172,140 @@ namespace roadscript::cli {
         return capacity;
     }
 
+    namespace {
+        using Clock = std::chrono::steady_clock;
+
+        constexpr std::chrono::seconds kAnnounceAfter{1};
+        constexpr std::chrono::seconds kRepeatEvery{10};
+        std::atomic<bool> gProgressHeld{false};
+
+        // One write for one line, so that nothing else lands in the middle of it.
+        void sayProgress(const std::string &line) {
+#if defined(_WIN32)
+            std::cerr << line;
+#else
+            const ssize_t ignored = ::write(STDERR_FILENO, line.data(), line.size());
+            static_cast<void>(ignored);
+#endif
+        }
+    } // namespace
+
+    struct Stages::Watcher {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::string stage; // empty: nothing to say
+        Clock::time_point since;
+        Clock::time_point due;
+        bool named = false;
+        bool quit = false;
+        std::thread thread;
+
+        void run() {
+            std::unique_lock<std::mutex> lock(mutex);
+            while (!quit) {
+                if (stage.empty()) {
+                    changed.wait(lock);
+                    continue;
+                }
+                changed.wait_until(lock, due);
+                if (quit || stage.empty() || Clock::now() < due) {
+                    continue;
+                }
+                if (!gProgressHeld) {
+                    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - since).count();
+                    sayProgress(stage + (named ? "... still working (" + std::to_string(seconds) + " s)\n" : "...\n"));
+                    named = true;
+                }
+                due = Clock::now() + kRepeatEvery;
+            }
+        }
+
+        ~Watcher() {
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                quit = true;
+            }
+            changed.notify_all();
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    };
+
+    void holdProgress(bool held) {
+        gProgressHeld = held;
+    }
+
     Stages::Stages(const CommonOptions &options) {
 #if defined(_WIN32)
         const bool terminal = _isatty(2) != 0;
 #else
         const bool terminal = isatty(STDERR_FILENO) != 0;
 #endif
-        interactive_ = terminal && !options.json && !options.inWorkflow;
+        const char *ci = std::getenv("CI");
+        const bool automated = ci != nullptr && *ci != '\0' && std::strcmp(ci, "0") != 0 && std::strcmp(ci, "false") != 0;
+        interactive_ = terminal && !options.json && !automated;
+        if (!options.progressLabel.empty()) {
+            label_ = options.progressLabel + ": ";
+        }
     }
 
-    void Stages::reading(std::uintmax_t fileBytes) const {
-        if (interactive_ && fileBytes >= kSlowFileBytes) {
-            std::cerr << "Reading image...\n";
+    Stages::~Stages() = default;
+
+    // Names the stage at once when `now`, and otherwise leaves it to the watcher to name one that goes on.
+    void Stages::start(const std::string &stage, bool now) {
+        if (!interactive_) {
+            return;
         }
+        if (now) {
+            sayProgress(label_ + stage + "...\n");
+        }
+#if !defined(_WIN32)
+        if (!watcher_) {
+            // The watcher takes no signals: an interrupt is handled by the thread that does the work, whose own
+            // blocking of signals while publishing then holds.
+            sigset_t all;
+            sigset_t previous;
+            sigfillset(&all);
+            pthread_sigmask(SIG_SETMASK, &all, &previous);
+            try {
+                auto watcher = std::make_unique<Watcher>();
+                watcher->thread = std::thread(&Watcher::run, watcher.get());
+                watcher_ = std::move(watcher);
+            } catch (const std::exception &) {
+                // Without a thread there is only the naming above.
+            }
+            pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+        }
+#endif
+        if (watcher_) {
+            {
+                const std::lock_guard<std::mutex> lock(watcher_->mutex);
+                watcher_->stage = label_ + stage;
+                watcher_->named = now;
+                watcher_->since = Clock::now();
+                watcher_->due = watcher_->since + (now ? kRepeatEvery : kAnnounceAfter);
+            }
+            watcher_->changed.notify_all();
+        }
+    }
+
+    void Stages::reading(std::uintmax_t fileBytes) {
+        start("Reading image", fileBytes >= kSlowFileBytes);
     }
 
     void Stages::setImage(int width, int height) {
         large_ = static_cast<long long>(width) * static_cast<long long>(height) >= kSlowPixels;
     }
 
-    void Stages::begin(const char *stage) const {
-        if (interactive_ && large_) {
-            std::cerr << stage << "...\n";
+    void Stages::begin(const char *stage) {
+        start(stage, large_);
+    }
+
+    void Stages::end() {
+        if (watcher_) {
+            const std::lock_guard<std::mutex> lock(watcher_->mutex);
+            watcher_->stage.clear();
         }
     }
 } // namespace roadscript::cli

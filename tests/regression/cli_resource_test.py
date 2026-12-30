@@ -624,6 +624,15 @@ def run_tests(work, binary, libraries, needs):
     check(r.returncode != 0 and b"written up to 1,000,000" in r.stderr and not (work / "w1.png").exists(),
           "a workflow step is refused the same way", show(r))
 
+    # ---- pressure that turns critical while the question waits ----
+    # The picture is a header only, so a command that goes on to decode it says it cannot be read.
+    write_header(work / "asked.png", 9000, 6000)
+    status, seen, _ = terminal("extract", "--in", "asked.png", answer=b"y\n", pressure="1,4")
+    check(status == 1 and "Continue? [y/N]" in seen and "critical memory pressure" in seen
+          and "not a readable image" not in seen, "the system is read again after the answer, before decoding", seen)
+    status, seen, _ = terminal("extract", "--in", "asked.png", answer=b"y\n", pressure="1,1")
+    check("Continue? [y/N]" in seen and "not a readable image" in seen, "and otherwise the command goes on", seen)
+
     # ---- the flags themselves ----
     for command in ("info", "embed", "extract", "verify", "run"):
         r = run("help", command)

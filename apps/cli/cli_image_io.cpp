@@ -281,8 +281,7 @@ namespace roadscript::cli {
             return result;
         }
         if (inspected.readable) {
-            const bool changed = fs::file_size(path, ec) != inspected.fileBytes ||
-                                 fs::last_write_time(path, ec) != inspected.modified;
+            const bool changed = fileStamp(path) != inspected.stamp;
             const std::optional<ImageSize> &size = inspected.source.size;
             if (changed || (size && (static_cast<std::uint32_t>(stored.cols) != size->width ||
                                      static_cast<std::uint32_t>(stored.rows) != size->height))) {

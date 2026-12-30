@@ -4,6 +4,7 @@
  *
  * RSE_TEST_MEMSIZE=<bytes>   the installed memory; `fail` makes it unreadable
  * RSE_TEST_PRESSURE=<level>  1 normal, 2 warning, 4 critical; `fail` makes it unreadable
+ *                           a list such as `1,1,4` answers successive readings in turn, the last one repeating
  *
  * Without a variable the computer's own figure is passed through.
  */
@@ -32,6 +33,10 @@ static int my_sysctlbyname(const char *name, void *out, size_t *length, void *in
     }
     if (name && strcmp(name, "kern.memorystatus_vm_pressure_level") == 0 &&
         (value = getenv("RSE_TEST_PRESSURE")) != 0) {
+        static int readings = 0;
+        for (int skip = readings++; skip > 0 && strchr(value, ',') != 0; --skip) {
+            value = strchr(value, ',') + 1;
+        }
         return answer(value, out, length, sizeof(int));
     }
     return sysctlbyname(name, out, length, in, inLength);

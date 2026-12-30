@@ -113,7 +113,7 @@ The binary is written to `build/rse`. Direct integration or redistribution of th
 ├── docs/             # Quick start, CLI, DSL and tooling documentation
 ├── examples/         # Example workflow scripts (source tree)
 ├── packaging/macos/  # Download-archive assembly and distribution examples
-├── tests/            # CLI-level regression tests and fixtures
+├── tests/            # Regression tests and fixtures; tests/README.md says which build without the Engine
 ├── tools/            # Evaluation and reporting helpers
 ├── USAGE_POLICY.md
 ├── THIRD_PARTY_NOTICES.txt

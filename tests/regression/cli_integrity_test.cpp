@@ -691,8 +691,9 @@ namespace {
         for (const auto &[what, bytes] : ignored) {
             writeBytes(gDir / "gk-bad.png", bytes);
             const Run r = embed("gk-bad.png", "gk-bad-out.jpg");
-            // The PNG library may note the chunk on standard error; the CLI claims no transparency.
-            check(r.code == 0 && !contains(r.err, "transparency") &&
+            // The CLI claims no transparency, and says that the entry was passed over.
+            check(r.code == 0 && !contains(r.err, "does not support transparency") &&
+                      contains(r.err, "tRNS) is damaged or misplaced") &&
                       cli::loadOrientedImage((gDir / "gk-bad.png").string()).image.type() == CV_8UC1,
                   "invalid tRNS is ignored: " + what, r.out + r.err);
         }
@@ -1974,10 +1975,9 @@ namespace {
         for (const int header : {56, 108, 124}) {
             Masked how{{kByte0, kByte1, kByte2}, header};
             cli::LoadedImage got = load(maskedBmp(small, how));
-            check(got.image.type() == CV_8UC4 && samePixels(threeChannels(got.image), small) &&
-                      cv::norm(alphaOf(got.image), cv::Mat(small.size(), CV_8UC1, cv::Scalar(255)), cv::NORM_INF) == 0 &&
-                      !inspect().source.maskedBytes,
-                  std::to_string(header) + "-byte header without an alpha mask stays opaque");
+            check(got.image.type() == CV_8UC3 && samePixels(got.image, small) &&
+                      inspect().source.transparency == false && inspect().source.color == cli::ColorModel::Rgb,
+                  std::to_string(header) + "-byte header without an alpha mask has three channels, colours exact");
             how.alphaMask = kByte3;
             got = load(maskedBmp(small, how));
             bool kept = got.image.type() == CV_8UC4 && samePixels(threeChannels(got.image), small);
@@ -1985,6 +1985,49 @@ namespace {
                 kept = got.image.at<cv::Vec4b>(0, x)[3] == (x * 11 + 7) % 256;
             }
             check(kept, std::to_string(header) + "-byte header with an alpha mask keeps its alpha");
+            check(inspect().source.transparency == true && !inspect().source.maskedBytes,
+                  std::to_string(header) + "-byte header with an alpha mask is left to the decoder");
+
+            // Declared alpha is kept even when every value of it is opaque.
+            how.spare = 255;
+            got = load(maskedBmp(small, how));
+            check(got.image.type() == CV_8UC4 && samePixels(threeChannels(got.image), small),
+                  std::to_string(header) + "-byte header: opaque but declared alpha is kept");
+        }
+        // The other arrangements of whole bytes, without alpha.
+        for (const int header : {56, 108, 124}) {
+            int wrong = 0;
+            for (const std::array<std::uint32_t, 3> &masks :
+                 {std::array<std::uint32_t, 3>{kByte0, kByte1, kByte2}, {kByte3, kByte2, kByte1}, {kByte1, kByte3, kByte0}}) {
+                const cli::LoadedImage got = load(maskedBmp(small, Masked{masks, header}));
+                wrong += got.status == cli::ImageLoadStatus::Ok && samePixels(got.image, small) ? 0 : 1;
+            }
+            check(wrong == 0, std::to_string(header) + "-byte header: other whole-byte arrangements are exact");
+        }
+        // What the decoder would get wrong behind a longer header is refused before it is decoded.
+        for (const int header : {56, 108, 124}) {
+            const std::string in = "-byte header with ";
+            const auto refused = [&](const std::string &what, const Masked &how) {
+                const cli::LoadedImage got = load(maskedBmp(small, how));
+                check(got.status == cli::ImageLoadStatus::Undecodable && got.image.empty(),
+                      std::to_string(header) + in + what + " is not read");
+            };
+            refused("no red mask", Masked{{0, kByte1, kByte0}, header});
+            refused("no green mask", Masked{{kByte2, 0, kByte0}, header});
+            refused("no blue mask", Masked{{kByte2, kByte1, 0}, header});
+            refused("no colour masks", Masked{{0, 0, 0}, header});
+            refused("two colours in one byte", Masked{{kByte2, kByte2, kByte0}, header});
+            refused("overlapping masks", Masked{{0x00ffff00u, kByte1, kByte0}, header});
+            refused("a mask in two pieces", Masked{{0x00f0000fu, kByte1, 0x000f00f0u}, header});
+            refused("alpha over a colour", Masked{{kByte2, kByte1, kByte0}, header, 3, kByte1});
+            refused("alpha in two pieces", Masked{{kByte2, kByte1, kByte0}, header, 3, 0x81000000u});
+            const Masked tenBit{{0x3ff00000u, 0x000ffc00u, 0x000003ffu}, header};
+            writeBytes(dir / "f.bmp", maskedBmp(small, tenBit));
+            check(!inspect().source.maskedBytes || (*inspect().source.maskedBytes)[0] >= 0,
+                  std::to_string(header) + in + "ten-bit masks is left to the decoder");
+            std::string cut = maskedBmp(small, Masked{{kByte2, kByte1, kByte0}, header});
+            check(load(cut.substr(0, 66)).status == cli::ImageLoadStatus::Undecodable,
+                  std::to_string(header) + in + "masks cut short is not read");
         }
         {
             Masked how;
@@ -2077,12 +2120,120 @@ namespace {
         // A refusal writes nothing, and the limits are still looked at first.
         writeBytes(dir / "bad.bmp", maskedBmp(colour, Masked{{kByte2, kByte2, kByte0}}));
         const Run refusedEmbed = rse("embed --in masks/bad.bmp --out masks/bad.png --msg-block masks --json");
-        check(refusedEmbed.code != 0 && !fs::exists(dir / "bad.png") && contains(refusedEmbed.out, "not a readable image"),
+        check(refusedEmbed.code != 0 && !fs::exists(dir / "bad.png") && contains(refusedEmbed.out, "colour masks") &&
+                  contains(refusedEmbed.out, "\"error_code\": \"invalid_image\""),
               "embed refuses unusable masks and writes nothing", refusedEmbed.out);
+        for (const std::string command : {"extract --in masks/bad.bmp", "verify --in masks/bad.bmp", "info --in masks/bad.bmp"}) {
+            const Run r = rse(command);
+            check(r.code != 0 && contains(r.err, "colour masks") && contains(r.err, "24-bit BMP"),
+                  "unusable masks are explained: " + command, r.out + r.err);
+        }
+
+        // A V5 file without alpha, end to end: the same marked pixels and figure as the colours in a PNG.
+        writeBytes(dir / "v5rgb.bmp", maskedBmp(colour, Masked{{kByte2, kByte1, kByte0}, 124}));
+        const Run v5 = rse("embed --in masks/v5rgb.bmp --out masks/v5rgb.png --msg-block masks --json");
+        check(v5.code == 0 && v5.err.empty() &&
+                  samePixels(cv::imread((dir / "v5rgb.png").string(), cv::IMREAD_UNCHANGED), expected) &&
+                  jsonValue(v5.out, "snr") == jsonValue(fromPng.out, "snr"),
+              "a V5 BMP without alpha embeds as its colours do", v5.out + v5.err);
+        check(contains(rse("embed --in masks/v5rgb.bmp --out masks/v5rgb.jpg --msg-block masks --json").out, "\"OK\""),
+              "and needs no transparency warning for JPEG");
+
         check(contains(rse("embed --in masks/bad.bmp --out masks/bad.png --msg-block m --max-pixels 100 --json").out,
                        "limit_exceeded"),
               "the pixel limit speaks before the masks");
         check(noTemporaryFiles(dir), "no temporary files after mask tests");
+    }
+
+    // --- damaged transparency ------------------------------------------------------------------------------------------
+
+    void testDamagedTransparency() {
+        const fs::path dir = gDir / "trns";
+        fs::create_directories(dir);
+        const std::string note = "tRNS) is damaged or misplaced";
+        const auto flagged = [&](const std::string &bytes) {
+            writeBytes(dir / "f.png", bytes);
+            return cli::inspectImage((dir / "f.png").string()).source.damagedTransparency;
+        };
+        const std::string value{'\0', '\x7f'};
+        const std::array<std::pair<const char *, std::string>, 3> damaged{{
+            {"a bad checksum", greyPng(8, transparentGrey(127, true))},
+            {"a wrong length", greyPng(8, pngChunk("tRNS", value + "x"))},
+            {"after the image data", greyPng(8, {}, pngChunk("tRNS", value))},
+        }};
+        for (const auto &[what, bytes] : damaged) {
+            check(flagged(bytes), std::string("a tRNS chunk with ") + what + " is noticed");
+            writeBytes(dir / "bad.png", bytes);
+            const Run embed = rse("embed --in trns/bad.png --out trns/out.png --msg-block trns --overwrite --json");
+            check(embed.code == 0 && contains(embed.err, note) && !contains(embed.out, "tRNS") &&
+                      embed.out.rfind("{\n", 0) == 0 && fromFile("trns/out.png").channels() == 3,
+                  std::string("embed warns on standard error: ") + what, embed.out + embed.err);
+            const Run info = rse("info --in trns/bad.png --json");
+            check(info.code == 0 && contains(info.err, note) && info.out.rfind("{\n", 0) == 0,
+                  std::string("info warns: ") + what, info.out + info.err);
+            const Run extract = rse("extract --in trns/out.png");
+            check(extract.code == 0 && !contains(extract.err, note), "extraction needs no such warning", extract.err);
+        }
+        for (const auto &[what, bytes] : std::array<std::pair<const char *, std::string>, 3>{{
+                 {"none", greyPng(8)},
+                 {"a valid one", greyPng(8, transparentGrey(127))},
+                 {"a damaged one and then a valid one", greyPng(8, transparentGrey(3, true) + transparentGrey(127))},
+             }}) {
+            check(!flagged(bytes), std::string("tRNS: ") + what + " is not flagged");
+            writeBytes(dir / "good.png", bytes);
+            const Run embed = rse("embed --in trns/good.png --out trns/good-out.png --msg-block trns --overwrite");
+            check(embed.code == 0 && !contains(embed.err, note), std::string("no warning: ") + what, embed.err);
+        }
+        check(noTemporaryFiles(dir), "no temporary files after transparency tests");
+    }
+
+    // --- a source replaced while it is being processed ------------------------------------------------------------------
+
+    void testSourceReplacement() {
+        const fs::path dir = gDir / "source";
+        fs::create_directories(dir);
+        const fs::path a = dir / "a.bmp";
+        const fs::path b = dir / "b.bmp";
+        const auto fresh = [&] {
+            fs::remove(a);
+            fs::remove(b);
+            cv::imwrite(a.string(), picture(640, 480));
+            cv::imwrite(b.string(), cv::Mat(480, 640, CV_8UC3, cv::Scalar(9, 8, 7))); // same size and length
+        };
+        const auto status = [](const cli::ImageInspection &header) { return cli::loadOrientedImage(header).status; };
+
+        fresh();
+        check(fs::file_size(a) == fs::file_size(b), "the two pictures have the same length");
+        cli::ImageInspection header = cli::inspectImage(a.string());
+        check(status(header) == cli::ImageLoadStatus::Ok && status(header) == cli::ImageLoadStatus::Ok,
+              "an untouched file loads, more than once");
+
+        const auto written = fs::last_write_time(a);
+        fs::last_write_time(b, written);
+        fs::rename(b, a);
+        check(fs::last_write_time(a) == written && status(header) == cli::ImageLoadStatus::Inconsistent,
+              "another file of the same length and time under the same name is not used");
+
+        fresh();
+        header = cli::inspectImage(a.string());
+        const auto before = fs::last_write_time(a);
+        writeBytes(a, readBytes(b)); // the same file, written over
+        fs::last_write_time(a, before);
+        check(status(header) == cli::ImageLoadStatus::Inconsistent,
+              "a file rewritten in place with its old time put back is not used");
+
+        fresh();
+        const fs::path link = dir / "link.bmp";
+        fs::remove(link);
+        fs::create_symlink("a.bmp", link);
+        header = cli::inspectImage(link.string());
+        check(status(header) == cli::ImageLoadStatus::Ok, "a link to an untouched file loads");
+        fs::last_write_time(b, fs::last_write_time(a));
+        fs::remove(link);
+        fs::create_symlink("b.bmp", link);
+        check(status(header) == cli::ImageLoadStatus::Inconsistent, "a link that now leads elsewhere is not used");
+        const Run viaLink = rse("embed --in source/link.bmp --out source/out.png --msg-block link");
+        check(viaLink.code == 0, "embed reads through a link as before", viaLink.err);
     }
 
     // --- checks before decoding ----------------------------------------------------------------------------------------
@@ -2215,12 +2366,13 @@ namespace {
               "a picture of another size than its header is not used");
         // Same picture size, so only the file's own length or time can show that it was written again.
         const fs::path again = gDir / "p.png";
+        const auto written = fs::last_write_time(again);
         std::ofstream(again, std::ios::binary | std::ios::app) << 'x'; // the decoder ignores what follows the picture
-        fs::last_write_time(again, header.modified);
+        fs::last_write_time(again, written);
         check(cli::loadOrientedImage(header).status == cli::ImageLoadStatus::Inconsistent,
               "a file whose length changed after inspection is not used");
         header = cli::inspectImage(again.string());
-        fs::last_write_time(again, header.modified + std::chrono::seconds(5));
+        fs::last_write_time(again, fs::last_write_time(again) + std::chrono::seconds(5));
         check(cli::loadOrientedImage(header).status == cli::ImageLoadStatus::Inconsistent,
               "a file written again after inspection is not used");
         check(noTemporaryFiles(gDir), "no temporary files after preflight tests");
@@ -2257,6 +2409,8 @@ int main(int argc, char **argv) {
     testUnsupportedPixels();
     testOs2Bmp();
     testBmpMasks();
+    testDamagedTransparency();
+    testSourceReplacement();
 
     fs::remove_all(gDir);
     std::cout << "cli integrity: " << (gChecks - gFailures) << "/" << gChecks << " checks passed\n";

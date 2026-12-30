@@ -1,8 +1,11 @@
 // The resource policy and its estimator with made-up figures, and the two points where a command applies them.
-#include "apps/cli/cli_resource_gate.hpp"
+// With RSE_POLICY_ONLY it holds the policy and estimator alone, which need neither the Engine nor OpenCV.
 #include "apps/cli/cli_resource_policy.hpp"
+#ifndef RSE_POLICY_ONLY
+#include "apps/cli/cli_resource_gate.hpp"
 
 #include <opencv2/imgcodecs.hpp>
+#endif
 
 #include <cstdint>
 #include <filesystem>
@@ -447,6 +450,38 @@ namespace {
               "other formats are read to their own limit");
     }
 
+    // How the estimate moves as a picture grows.
+    void testContinuity() {
+        const auto estimated = [](Operation operation, std::uint64_t width, std::uint64_t height) {
+            return resource::estimateMemory(operation, facts(width, height), OutputKind::Png)->bytes;
+        };
+        for (const Operation operation : {Operation::ClassicDecode, Operation::ClassicSearch, Operation::ClassicEmbed}) {
+            bool wider = true, taller = true;
+            for (const std::uint64_t height : {64u, 65u, 500u}) {
+                std::uint64_t last = 0;
+                for (const std::uint64_t width : {1000u, 32767u, 32768u, 32769u, 40000u, 100000u, 1000000u}) {
+                    const std::uint64_t now = estimated(operation, width, height);
+                    wider = wider && now >= last;
+                    last = now;
+                }
+            }
+            std::uint64_t last = 0;
+            for (const std::uint64_t height : {64u, 65u, 128u, 1000u, 10000u}) {
+                const std::uint64_t now = estimated(operation, 100000, height);
+                taller = taller && now >= last;
+                last = now;
+            }
+            check(wider, "a wider picture is never estimated lower");
+            check(taller, "a taller wide picture is never estimated lower");
+            // The one step in the model, where a wide picture's band starts to be counted, stays far below any budget.
+            for (const std::uint64_t height : {64u, 1000u}) {
+                check(estimated(operation, 32769, height) - estimated(operation, 32768, height) < 101'000'000,
+                      "the step at 32,768 is under 101 MB");
+            }
+        }
+    }
+
+#ifndef RSE_POLICY_ONLY
     // What is decoded is judged again. The header is made to say less than the file holds.
     void testRevalidation() {
         const std::filesystem::path path =
@@ -496,6 +531,7 @@ namespace {
               "a file that cannot be opened is left to the loader");
         std::filesystem::remove(path);
     }
+#endif
 } // namespace
 
 int main() {
@@ -505,7 +541,10 @@ int main() {
     testPrecedence();
     testShapes();
     testPngSides();
+    testContinuity();
+#ifndef RSE_POLICY_ONLY
     testRevalidation();
+#endif
     std::cout << "cli resource policy: " << (gChecks - gFailures) << "/" << gChecks << " checks passed\n";
     return gFailures == 0 ? 0 : 1;
 }

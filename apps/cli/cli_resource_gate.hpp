@@ -44,6 +44,10 @@ namespace roadscript::cli {
     std::optional<int> refuseImpossible(const CommandIR &command, const ImageInspection &header,
                                         resource::Situation situation);
 
+    // For the boundaries after admission, before anything is published: stops when the system has come to report
+    // critical memory pressure. Returns the exit status, having said why. No permission changes this.
+    std::optional<int> stopUnderCriticalPressure(const CommandIR &command);
+
     struct AdmittedImage {
         LoadedImage loaded;
         std::optional<int> refused; // the exit status, when the decoded picture was not admitted

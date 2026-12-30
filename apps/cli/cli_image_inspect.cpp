@@ -4,8 +4,10 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
+#include <sys/stat.h>
 #include <vector>
 
 // Each reader below follows the decoder that will later read the same file (OpenCV 5.1.0 and the libraries it bundles),
@@ -139,6 +141,7 @@ namespace roadscript::cli {
             bool transparent = colorType == 4 || colorType == 6;
             bool imageData = false;
             bool exifSeen = false;
+            bool damaged = false; // a tRNS chunk that was passed over
             for (int chunks = 0; chunks < kMaxChunks && readAt(in, at, chunk.data(), chunk.size()); ++chunks) {
                 const std::uint32_t length = be32(chunk.data());
                 const auto is = [&](const char *type) { return std::memcmp(chunk.data() + 4, type, 4) == 0; };
@@ -155,6 +158,8 @@ namespace roadscript::cli {
                     result.source.animated = true;
                 } else if (!imageData && is("PLTE") && length <= 768 && length % 3 == 0) {
                     paletteEntries = length / 3;
+                } else if (imageData && !transparent && is("tRNS")) {
+                    damaged = true; // too late: it has to come before the image data
                 } else if (!imageData && !transparent && is("tRNS")) {
                     const bool usable = (colorType == 0 && length == 2) || (colorType == 2 && length == 6) ||
                                         (colorType == 3 && length >= 1 && length <= paletteEntries);
@@ -167,10 +172,14 @@ namespace roadscript::cli {
                             result.source.transparentGrey =
                                 static_cast<int>(((body[4] << 8) | body[5]) & ((1u << depth) - 1u));
                         }
+                    } else {
+                        damaged = true;
                     }
                 }
                 at += 12 + static_cast<std::uint64_t>(length);
             }
+
+            result.source.damagedTransparency = damaged && !transparent;
 
             if (knownDepth && result.source.color != ColorModel::Unknown) {
                 result.source.bitsPerSample = depth;
@@ -367,6 +376,33 @@ namespace roadscript::cli {
             return bytes;
         }
 
+        // A header of 56 bytes or more holds red, green, blue and alpha masks from offset 54, which the decoder applies.
+        // It ignores all of them when a colour mask is empty, and reads overlapping or broken ones as written, so such
+        // files are not decoded. An empty alpha mask means the picture has no alpha channel.
+        std::optional<std::array<int, 3>> bmpLongHeaderMasks(std::ifstream &in) {
+            constexpr std::array<int, 3> kUnusable{-1, -1, -1};
+            std::array<unsigned char, 16> bytes{};
+            if (!readAt(in, 54, bytes.data(), bytes.size())) {
+                return kUnusable;
+            }
+            std::uint32_t taken = 0;
+            for (int channel = 0; channel < 4; ++channel) {
+                const std::uint32_t mask = le32(bytes.data() + channel * 4);
+                if (mask == 0) {
+                    if (channel < 3) {
+                        return kUnusable;
+                    }
+                    return std::array<int, 3>{2, 1, 0}; // the decoder hands over blue, green, red and an opaque byte
+                }
+                const std::uint32_t low = mask & (~mask + 1u);
+                if ((mask & (mask + low)) != 0 || (mask & taken) != 0) { // bits with a gap, or bits used twice
+                    return kUnusable;
+                }
+                taken |= mask;
+            }
+            return std::nullopt; // the decoder reads these as they are meant
+        }
+
         void inspectBmp(std::ifstream &in, ImageInspection &result) {
             std::array<unsigned char, 34> h{};
             if (!readAt(in, 0, h.data(), 26)) {
@@ -400,8 +436,9 @@ namespace roadscript::cli {
             result.source.bitsPerSample = static_cast<int>(bits);
             result.decoded.bytesPerSample = 1;
             int channels = bits == 32 && compression != 0 ? 4 : 3;
-            if (bits == 32 && compression == 3 && headerSize < 56) {
-                result.source.maskedBytes = bmpMaskedBytes(in, headerSize, le32(h.data() + 10));
+            if (bits == 32 && compression == 3) {
+                result.source.maskedBytes = headerSize < 56 ? bmpMaskedBytes(in, headerSize, le32(h.data() + 10))
+                                                            : bmpLongHeaderMasks(in);
             }
             if (bits <= 8) {
                 // Grey when every palette entry is, as the decoder judges it.
@@ -636,6 +673,23 @@ namespace roadscript::cli {
         return *pixels * perPixel;
     }
 
+    std::optional<FileStamp> fileStamp(const std::string &path) {
+        struct stat info{};
+        if (::stat(path.c_str(), &info) != 0) {
+            return std::nullopt;
+        }
+#if defined(__APPLE__)
+        const struct timespec modified = info.st_mtimespec;
+        const struct timespec changed = info.st_ctimespec;
+#else
+        const struct timespec modified = info.st_mtim;
+        const struct timespec changed = info.st_ctim;
+#endif
+        return FileStamp{static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino),
+                         static_cast<std::uint64_t>(info.st_size), modified.tv_sec, modified.tv_nsec,
+                         changed.tv_sec, changed.tv_nsec};
+    }
+
     ImageInspection inspectImage(const std::string &path) {
         ImageInspection result;
         result.path = path;
@@ -643,6 +697,7 @@ namespace roadscript::cli {
         if (!fs::is_regular_file(path, ec)) {
             return result;
         }
+        result.stamp = fileStamp(path);
         std::ifstream in(path, std::ios::binary);
         if (!in) {
             return result;
@@ -650,7 +705,6 @@ namespace roadscript::cli {
         result.readable = true;
         const std::uintmax_t bytes = fs::file_size(path, ec);
         result.fileBytes = ec ? 0 : static_cast<std::uint64_t>(bytes);
-        result.modified = fs::last_write_time(path, ec);
 
         std::array<unsigned char, 32> h{};
         in.read(reinterpret_cast<char *>(h.data()), static_cast<std::streamsize>(h.size()));

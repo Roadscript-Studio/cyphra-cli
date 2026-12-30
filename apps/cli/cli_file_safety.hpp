@@ -27,7 +27,7 @@ namespace roadscript::cli {
     // SIGKILL and power loss cannot be handled: a temporary file can remain, but the destination is never partial.
     class InterruptGuard {
     public:
-        explicit InterruptGuard(bool jsonMode);
+        explicit InterruptGuard(bool jsonMode, bool inWorkflow = false);
         ~InterruptGuard();
         InterruptGuard(const InterruptGuard &) = delete;
         InterruptGuard &operator=(const InterruptGuard &) = delete;

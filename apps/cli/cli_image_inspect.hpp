@@ -2,7 +2,6 @@
 
 #include <array>
 #include <cstdint>
-#include <filesystem>
 #include <optional>
 #include <string>
 
@@ -32,13 +31,17 @@ namespace roadscript::cli {
         // A tRNS chunk that is invalid (wrong length, bad checksum, after the image data) is not reported; the decoder
         // ignores such a chunk too.
         std::optional<int> transparentGrey;
+        // PNG only: a tRNS chunk that the decoder ignores (wrong length, bad checksum, after the image data), so the
+        // transparency it meant to give is lost.
+        bool damagedTransparency = false;
         int orientation = 1; // the EXIF value, 1..8
         bool progressive = false; // progressive JPEG or interlaced PNG
         bool animated = false; // APNG or animated WebP; only one frame is ever read
         bool os2Header = false; // a BMP with the 12-byte header of OS/2 1.x
-        // A 32-bit BMP whose colour masks follow or sit in a header of less than 56 bytes, which the decoder does not
-        // read: which byte of each stored pixel is red, green and blue, in that order. All -1 when the file does not
-        // give three separate whole bytes in a 40- or 52-byte header, and then it is not decoded.
+        // A 32-bit BMP with colour masks whose decoded pixels have to be put in order or cut down to three channels:
+        // which byte of each decoded pixel is red, green and blue, in that order. Behind a header of less than 56 bytes
+        // the decoder does not read the masks; behind a longer one it does, but it adds an opaque alpha channel when the
+        // file declares none. All -1 when the masks cannot be read reliably, and then the file is not decoded.
         std::optional<std::array<int, 3>> maskedBytes;
     };
 
@@ -49,11 +52,27 @@ namespace roadscript::cli {
         std::optional<int> bytesPerSample;
     };
 
+    // Which file a name leads to (a link is followed), how long it is, and when it was last written and changed. The
+    // change time cannot be set by a program, so a rewrite that puts the old modification time back still shows.
+    struct FileStamp {
+        std::uint64_t device = 0;
+        std::uint64_t inode = 0;
+        std::uint64_t bytes = 0;
+        std::int64_t modifiedSeconds = 0;
+        std::int64_t modifiedNanoseconds = 0;
+        std::int64_t changedSeconds = 0;
+        std::int64_t changedNanoseconds = 0;
+        bool operator==(const FileStamp &) const = default;
+    };
+
+    // Nothing when the file cannot be looked at.
+    std::optional<FileStamp> fileStamp(const std::string &path);
+
     struct ImageInspection {
         std::string path;
         bool readable = false; // a regular file that could be opened
         std::uint64_t fileBytes = 0;
-        std::filesystem::file_time_type modified{};
+        std::optional<FileStamp> stamp; // taken before the header was read
         ImageFormat format = ImageFormat::Unrecognized;
         SourceMetadata source;
         ExpectedPixels decoded;

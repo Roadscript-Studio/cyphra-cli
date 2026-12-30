@@ -98,9 +98,12 @@ namespace roadscript::cli {
 
         // Puts the question. Only "y" or "yes" is a yes; an empty line, the end of input or anything else is a no.
         bool confirmed() {
+            holdProgress(true);
             std::cerr << "Continue? [y/N] " << std::flush;
             std::string answer;
-            if (!std::getline(std::cin, answer)) {
+            const bool answered = static_cast<bool>(std::getline(std::cin, answer));
+            holdProgress(false);
+            if (!answered) {
                 std::cerr << "\n";
                 return false;
             }
@@ -285,6 +288,7 @@ namespace roadscript::cli {
             }
             resource::Situation granted = situation;
             granted.authorized = true;
+            granted.system.pressure = querySystemMemory().pressure; // time has passed at the question
             return settleAdmission(command, granted, admission);
         }
         if (!decision.mayProceed()) {
@@ -319,6 +323,17 @@ namespace roadscript::cli {
         return refuse(command, situation, decision);
     }
 
+    std::optional<int> stopUnderCriticalPressure(const CommandIR &command) {
+        if (querySystemMemory().pressure != MemoryPressure::Critical) {
+            return std::nullopt;
+        }
+        return reportFailure(command.options.json, error_code::kResourceRefused,
+                             "the system reported critical memory pressure while the image was being processed, so it "
+                             "was stopped before the output was saved. Nothing was written. Close other programs and "
+                             "try again.",
+                             command.options.allowLargeImage ? "--allow-large-image does not change this." : "");
+    }
+
     AdmittedImage loadAdmitted(const CommandIR &command, const ImageInspection &header, Admission &admission) {
         AdmittedImage result;
         result.loaded = loadOrientedImage(header);
@@ -326,6 +341,7 @@ namespace roadscript::cli {
             return result;
         }
         resource::Situation actual = admission.situation;
+        actual.system.pressure = querySystemMemory().pressure; // decoding takes time, and memory
         actual.image->width = static_cast<std::uint64_t>(result.loaded.image.cols);
         actual.image->height = static_cast<std::uint64_t>(result.loaded.image.rows);
         actual.image->bytesPerSample = static_cast<int>(result.loaded.image.elemSize1());

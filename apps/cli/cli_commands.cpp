@@ -97,6 +97,13 @@ namespace roadscript::cli {
         constexpr const char *kUnsupportedEmbedPixels =
             "unsupported image format (8-bit grayscale, color or color with alpha only)";
 
+        constexpr const char *kUnreadableMasks =
+            "the BMP colour masks are missing, overlapping or broken, so the picture's colours cannot be read reliably. "
+            "Nothing was decoded.";
+        constexpr const char *kDamagedTransparency =
+            "The PNG's transparency entry (tRNS) is damaged or misplaced and was ignored, so the pixels it was meant to "
+            "make transparent are read as opaque.";
+
         // What the header must give before anything is decoded: a size, without which neither the limits the user set
         // nor the memory needed can be judged, and which the decoder needs too. The limits are applied to it here, so
         // that a picture over a limit is refused before any pixel buffer exists. Returns 0 to go on.
@@ -106,7 +113,14 @@ namespace roadscript::cli {
                 return 0; // a file that cannot be opened is reported by the loader
             }
             if (const std::optional<ImageSize> size = header.orientedSize()) {
-                return checkImageGuardrails(size->width, size->height, command);
+                if (const int status = checkImageGuardrails(size->width, size->height, command)) {
+                    return status;
+                }
+                if (header.source.maskedBytes && (*header.source.maskedBytes)[0] < 0) {
+                    return reportFailure(options.json, error_code::kInvalidImage, kUnreadableMasks,
+                                         "Save the picture again as a PNG or a 24-bit BMP.");
+                }
+                return 0;
             }
             LoadedImage undecoded;
             undecoded.status = ImageLoadStatus::Undecodable;
@@ -456,9 +470,10 @@ namespace roadscript::cli {
                 return kExitUsage;
             }
 
-            const bool incomplete = jpegIsIncomplete(options.inputPath);
             const std::string example = std::string(argv0) + " info --in photo.jpg";
             const ImageInspection header = inspectImage(options.inputPath);
+            const bool incomplete = jpegIsIncomplete(options.inputPath);
+            Stages stages(options);
             if (checkHeader(header, command, example) != 0 ||
                 (options.hasMessage && checkMessageGuardrail(options.message, command) != 0)) {
                 return kExitFailure;
@@ -489,6 +504,7 @@ namespace roadscript::cli {
                     admission)) {
                 return *status;
             }
+            stages.reading(fileSizeOrZero(options.inputPath));
             const AdmittedImage admitted = loadAdmitted(command, header, admission);
             const LoadedImage &loaded = admitted.loaded;
             if (loaded.status != ImageLoadStatus::Ok) {
@@ -501,8 +517,12 @@ namespace roadscript::cli {
             if (checkImageGuardrails(image.cols, image.rows, command) != 0) {
                 return kExitFailure;
             }
+            stages.end();
             if (incomplete && !options.json) {
                 printWarningLine(std::cerr, kIncompleteWarning);
+            }
+            if (header.source.damagedTransparency) {
+                printWarningLine(std::cerr, std::string(kDamagedTransparency) + " `embed` would not keep it.");
             }
             const std::size_t messageBytes = options.message.size();
 
@@ -576,6 +596,8 @@ namespace roadscript::cli {
                         static_cast<unsigned long long>(plan.effectivePayloadBytes);
                 if (options.hasMessage && available && fits) {
                     cv::Mat source = ensureBGRA(image);
+                    stages.setImage(source.cols, source.rows);
+                    stages.begin("Checking whether the message fits");
                     cv::Mat trial(source.rows, source.cols, source.type());
                     roadscript::watermark::EmbedOptions embedOptions;
                     embedOptions.protocol = options.protocol;
@@ -746,6 +768,7 @@ namespace roadscript::cli {
             if (const auto existing = findExistingOutput(command, existingNote)) {
                 return reportFailure(options.json, error_code::kOutputExists, *existing, existingNote);
             }
+            const ImageInspection header = inspectImage(options.inputPath);
             if (jpegIsIncomplete(options.inputPath)) {
                 return reportFailure(
                     options.json,
@@ -760,7 +783,6 @@ namespace roadscript::cli {
             const std::string example =
                 std::string(argv0) + " embed --in photo.jpg --out marked.png --message \"hello\"";
             const bool mosaic = roadscript::watermark::isMosaicProtocol(options.protocol);
-            const ImageInspection header = inspectImage(options.inputPath);
             if (checkHeader(header, command, example) != 0) {
                 return kExitFailure;
             }
@@ -829,6 +851,9 @@ namespace roadscript::cli {
                                      loaded.image.cols, loaded.image.rows);
             }
 
+            if (header.source.damagedTransparency) {
+                printWarningLine(std::cerr, std::string(kDamagedTransparency) + " The output does not keep it.");
+            }
             cv::Mat inputBGRA = ensureBGRA(loaded.image);
 
             const int width = inputBGRA.cols;
@@ -888,6 +913,9 @@ namespace roadscript::cli {
             // move it into place. An existing destination is untouched unless all of this succeeds.
             const std::string extension = fileExtension(options.outputPath);
             const std::string saveFailure = "failed to save output image: " + options.outputPath;
+            if (const auto status = stopUnderCriticalPressure(command)) {
+                return *status;
+            }
             stages.begin("Encoding output");
             // The Engine works in BGRA. A picture that had no alpha channel is written without one; a picture that had
             // one keeps it, opaque or not.
@@ -912,6 +940,9 @@ namespace roadscript::cli {
             std::vector<unsigned char>().swap(encoded);
             marked.release();
 
+            if (const auto status = stopUnderCriticalPressure(command)) {
+                return *status;
+            }
             stages.begin("Verifying watermark");
             const VerificationOutcome verification = verifyEncodedFile(output.temporaryPath(), options);
             if (verification.outOfMemory) {
@@ -938,6 +969,7 @@ namespace roadscript::cli {
                     return reportFailure(options.json, error_code::kOutputWrite,
                                          saveFailure + " (" + writeError + ")");
             }
+            stages.end();
             const double totalTimeMs = millisecondsSince(start);
             // Judged from the file that was written, not from its name. Standard error keeps --json output unchanged.
             if (sourceTransparent && !verification.keptAlpha) {
@@ -1032,10 +1064,10 @@ namespace roadscript::cli {
             }
 
             // An incomplete file is still read: a message recovered from it has passed its checksum.
+            const ImageInspection header = inspectImage(options.inputPath);
             const bool incomplete = jpegIsIncomplete(options.inputPath);
             Stages stages(options);
             const std::string example = std::string(argv0) + " " + labelPrefix + " --in marked.png";
-            const ImageInspection header = inspectImage(options.inputPath);
             if (checkHeader(header, command, example) != 0) {
                 return kExitFailure;
             }
@@ -1082,6 +1114,7 @@ namespace roadscript::cli {
             roadscript::watermark::DecodeResult decoded =
                 roadscript::watermark::decodeFromBGR(inputBGR, decodeOptions);
             const auto decodeEnd = std::chrono::steady_clock::now();
+            stages.end();
             const double decodeTimeMs =
                 std::chrono::duration<double, std::milli>(decodeEnd - decodeStart).count();
             const std::string decodeLayout =
@@ -1259,7 +1292,7 @@ namespace roadscript::cli {
     int executeCommandIR(CommandIR &command, std::string_view argv0) {
         const bool jsonMode = command.options.json;
         resetAllocationFailure();
-        const InterruptGuard interruptGuard(jsonMode);
+        const InterruptGuard interruptGuard(jsonMode, command.options.inWorkflow);
         try {
             return dispatchCommand(command, argv0);
         } catch (const std::exception &e) {

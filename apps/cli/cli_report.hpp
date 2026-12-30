@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <iosfwd>
+#include <memory>
 #include <string>
 
 // What the command handlers report: sizes in the units people know, message capacity, and which stage is running.
@@ -43,17 +44,33 @@ namespace roadscript::cli {
     // Taken from the Engine's own capacity and message planning, so the figures follow it.
     ClassicCapacity classicCapacity(int width, int height, bool keyedShuffle);
 
-    // Names the stage now running, on standard error, for a large image on a terminal. Silent for short operations,
-    // JSON output, redirected output and workflows. No percentages or estimates: none could be measured reliably.
+    // Says which stage is running, on standard error and only where a person is watching a terminal: never with --json,
+    // redirected or piped output, or in CI. A stage of a large picture is named as it starts. Any other stage is named
+    // once it has run for a second, and a stage still running says so every ten seconds, with the time it has taken.
+    // Whole lines only: no cursor control, no percentages and no estimates, since completion cannot be measured.
     class Stages {
     public:
         explicit Stages(const CommonOptions &options);
-        void reading(std::uintmax_t fileBytes) const;
+        ~Stages();
+        Stages(const Stages &) = delete;
+        Stages &operator=(const Stages &) = delete;
+
+        void reading(std::uintmax_t fileBytes);
         void setImage(int width, int height);
-        void begin(const char *stage) const;
+        void begin(const char *stage);
+        // Nothing more is said until the next stage begins.
+        void end();
 
     private:
+        struct Watcher;
+        void start(const std::string &stage, bool now);
+
         bool interactive_ = false;
         bool large_ = false;
+        std::string label_; // "Step 2 of 3: " in a workflow
+        std::unique_ptr<Watcher> watcher_;
     };
+
+    // While a question is waiting for its answer, no progress is written.
+    void holdProgress(bool held);
 } // namespace roadscript::cli
