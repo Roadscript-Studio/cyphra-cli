@@ -337,6 +337,10 @@ namespace roadscript::cli {
     AdmittedImage loadAdmitted(const CommandIR &command, const ImageInspection &header, Admission &admission) {
         AdmittedImage result;
         result.loaded = loadOrientedImage(header);
+        if (result.loaded.samplesAboveMaximum) {
+            printWarningLine(std::cerr, "Some samples are above the maximum value the file declares. They were read as "
+                                        "that maximum.");
+        }
         if (result.loaded.status != ImageLoadStatus::Ok || !admission.situation.image) {
             return result;
         }

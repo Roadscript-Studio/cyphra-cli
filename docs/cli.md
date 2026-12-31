@@ -27,7 +27,19 @@ Core commands:
 - An empty key, key-file path or variable name is an error. Leave the key out for a watermark without one.
 - `verify` reports whether a watermark can be recovered and does not print the message; `extract` prints it, and `--json` includes it for both.
 - Exit status: `0` success, `1` the command did not succeed, `2` the command line or key was wrong.
+- With the Classic protocol, `--layout keyed-shuffle` needs a key for `embed`, `extract` and `verify`; without one they exit `2` with
+  `invalid_arguments` before reading the image, and a workflow step (also in a dry run) fails. Earlier source versions
+  exited `1` after reading it. `info` needs no key to say what that layout would hold.
 - Mosaic capacity reported by `info` is an upper bound; `info --message` answers whether a particular message fits.
+
+## Layouts
+
+`embed` places the watermark in the `center-ring` layout, or with `--layout keyed-shuffle` in an order that depends on
+the key.
+
+For `extract` and `verify`, `auto` (the default) and `center-ring` search alike: the center-ring layout first and, when a
+key is given, the shuffled layout after it. `keyed-shuffle` searches only the shuffled layout. With `--json`, `layout` is
+what was asked for and `layout_used` is where the message was found.
 
 ## Common Usage
 
@@ -92,6 +104,11 @@ packet, as `embed` reports them. They are `0` when nothing was recovered.
   --in ./rse_classic.png \
   --json
 ```
+
+`extract` and `verify` still search an incomplete JPEG. On screen they warn; with `--json` they add
+`"input_incomplete": true`. The JPEG library may also print a line of its own on standard error.
+
+A command interrupted after it has saved its output ends without a JSON object; standard error says the file was saved.
 
 ## Workflow Execution
 

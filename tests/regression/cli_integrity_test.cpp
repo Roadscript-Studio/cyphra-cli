@@ -2189,6 +2189,315 @@ namespace {
 
     // --- a source replaced while it is being processed ------------------------------------------------------------------
 
+    // A PAM file stores red first and on its own scale, and the decoder leaves both that way. The expected picture of
+    // each case is worked out here from the stored samples, and saved as a PNG to embed beside the PAM.
+    void testPam() {
+        const fs::path dir = gDir / "pam";
+        fs::create_directories(dir);
+        const int width = 640;
+        const int height = 480;
+        cv::Mat scene;
+        cv::cvtColor(picture(width, height), scene, cv::COLOR_BGR2BGRA);
+        // Full white and black, so that the top and bottom of every range are among the samples.
+        cv::rectangle(scene, cv::Rect(width / 2, height / 2, 48, 48), cv::Scalar(255, 255, 255, 255), cv::FILLED);
+        cv::rectangle(scene, cv::Rect(width / 2 + 48, height / 2, 48, 48), cv::Scalar(0, 0, 0, 255), cv::FILLED);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                scene.at<cv::Vec4b>(y, x)[3] = static_cast<unsigned char>(255 * x / (width - 1));
+            }
+        }
+        struct Case {
+            const char *name;
+            int depth;
+            int maximum;
+            const char *type;
+        };
+        const Case cases[] = {{"rgb", 3, 255, "RGB"},          {"rgb-untyped", 3, 255, ""},
+                              {"rgb-254", 3, 254, "RGB"},      {"rgb-100", 3, 100, "RGB"},
+                              {"rgba", 4, 255, "RGB_ALPHA"},   {"rgba-31", 4, 31, "RGB_ALPHA"},
+                              {"grey", 1, 255, "GRAYSCALE"},   {"grey-untyped", 1, 255, ""},
+                              {"grey-100", 1, 100, "GRAYSCALE"}};
+        for (const Case &c : cases) {
+            std::string bytes = "P7\nWIDTH 640\nHEIGHT 480\nDEPTH " + std::to_string(c.depth) + "\nMAXVAL " +
+                std::to_string(c.maximum) + "\n" + (*c.type ? "TUPLTYPE " + std::string(c.type) + "\n" : std::string()) +
+                "ENDHDR\n";
+            cv::Mat expected(height, width, CV_8UC(c.depth));
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const cv::Vec4b &bgra = scene.at<cv::Vec4b>(y, x);
+                    // as a PAM stores them: red, green, blue, alpha, or one grey sample
+                    const int full[4] = {c.depth == 1 ? bgra[1] : bgra[2], bgra[1], bgra[0], bgra[3]};
+                    unsigned char *out = expected.ptr<unsigned char>(y) + x * c.depth;
+                    for (int i = 0; i < c.depth; ++i) {
+                        const int stored = (full[i] * c.maximum + 127) / 255;
+                        bytes += static_cast<char>(stored);
+                        out[c.depth >= 3 && i < 3 ? 2 - i : i] = static_cast<unsigned char>(stored * 255 / c.maximum);
+                    }
+                }
+            }
+            const std::string name = c.name;
+            const std::string label = "PAM " + name + ": ";
+            writeBytes(dir / (name + ".pam"), bytes);
+            cv::imwrite((dir / (name + ".png")).string(), expected);
+
+            const cli::LoadedImage loaded = cli::loadOrientedImage((dir / (name + ".pam")).string());
+            check(loaded.status == cli::ImageLoadStatus::Ok && loaded.image.type() == expected.type() &&
+                      cv::norm(loaded.image, expected, cv::NORM_INF) == 0,
+                  label + "every sample is read where it belongs, at full range");
+
+            const auto embed = [&](const std::string &source, const std::string &output) {
+                return rse("embed --in pam/" + source + " --out pam/" + output + " --message 'pam payload' --json");
+            };
+            const Run fromPam = embed(name + ".pam", name + "-a.png");
+            const Run fromPng = embed(name + ".png", name + "-b.png");
+            check(fromPam.code == 0 && fromPng.code == 0, label + "embeds as its PNG does", fromPam.out + fromPng.out);
+            check(!jsonValue(fromPam.out, "snr").empty() &&
+                      jsonValue(fromPam.out, "snr") == jsonValue(fromPng.out, "snr") &&
+                      jsonValue(fromPam.out, "width") == "640" && jsonValue(fromPam.out, "height") == "480",
+                  label + "same SNR and size as its PNG", fromPam.out + fromPng.out);
+            const cv::Mat a = cv::imread((dir / (name + "-a.png")).string(), cv::IMREAD_UNCHANGED);
+            const cv::Mat b = cv::imread((dir / (name + "-b.png")).string(), cv::IMREAD_UNCHANGED);
+            check(!a.empty() && a.type() == b.type() && a.size() == b.size() && cv::norm(a, b, cv::NORM_INF) == 0,
+                  label + "the same output pixels as from its PNG");
+            if (c.depth == 4 && !a.empty() && a.channels() == 4) {
+                cv::Mat alphaOut;
+                cv::Mat alphaIn;
+                cv::extractChannel(a, alphaOut, 3);
+                cv::extractChannel(expected, alphaIn, 3);
+                check(cv::norm(alphaOut, alphaIn, cv::NORM_INF) == 0, label + "alpha kept exactly");
+            }
+            const Run back = rse("extract --in pam/" + name + "-a.png --json");
+            check(back.code == 0 && contains(back.out, "pam payload"), label + "message recovered", back.out);
+        }
+
+        // A sample above the declared maximum counts as the maximum, as it does in a text-format PNM.
+        writeBytes(dir / "above.pam", "P7\nWIDTH 2\nHEIGHT 1\nDEPTH 1\nMAXVAL 100\nENDHDR\n" + std::string({'\x64', '\xc8'}));
+        const cli::LoadedImage above = cli::loadOrientedImage((dir / "above.pam").string());
+        check(above.status == cli::ImageLoadStatus::Ok && above.image.type() == CV_8UC1 &&
+                  above.image.at<unsigned char>(0, 0) == 255 && above.image.at<unsigned char>(0, 1) == 255,
+              "a PAM sample above its maximum is full, not wrapped round");
+
+        writeBytes(dir / "above-large.pam", "P7\nWIDTH 640\nHEIGHT 480\nDEPTH 1\nMAXVAL 100\nENDHDR\n" +
+                                                std::string(static_cast<std::size_t>(width) * height, '\xc8'));
+        const Run warned = rse("extract --in pam/above-large.pam");
+        check(contains(warned.err, "above the maximum"), "a PAM with samples above its maximum warns too", warned.err);
+
+        // Refused as before: two channels, and four without a tuple type, which the decoder cannot place. Refused now:
+        // a maximum of 1, which the decoder reads as packed bits.
+        writeBytes(dir / "rgba-untyped.pam", "P7\nWIDTH 640\nHEIGHT 480\nDEPTH 4\nMAXVAL 255\nENDHDR\n" +
+                                                 std::string(static_cast<std::size_t>(width) * height * 4, '\x60'));
+        const Run four = rse("embed --in pam/rgba-untyped.pam --out pam/no.png --message m --json");
+        check(four.code == 1 && contains(four.out, "invalid_image"), "an untyped four-channel PAM is still refused",
+              four.out);
+        writeBytes(dir / "grey-alpha.pam", "P7\nWIDTH 640\nHEIGHT 480\nDEPTH 2\nMAXVAL 255\nTUPLTYPE GRAYSCALE_ALPHA\n"
+                                           "ENDHDR\n" + std::string(static_cast<std::size_t>(width) * height * 2, '\x60'));
+        writeBytes(dir / "one-bit.pam", "P7\nWIDTH 640\nHEIGHT 480\nDEPTH 1\nMAXVAL 1\nTUPLTYPE BLACKANDWHITE\nENDHDR\n" +
+                                            std::string(static_cast<std::size_t>(width) * height, '\x01'));
+        const Run two = rse("embed --in pam/grey-alpha.pam --out pam/no.png --message m --json");
+        check(two.code == 1 && contains(two.out, "invalid_image"), "a two-channel PAM is still refused", two.out);
+        for (const char *command : {"info", "embed --out pam/no.png --message m", "extract", "verify"}) {
+            const Run r = rse(std::string(command) + " --in pam/one-bit.pam --json");
+            check(r.code == 1 && contains(r.out, "invalid_image") && contains(r.out, "maximum value of 1"),
+                  "a one-bit PAM is refused by " + std::string(command), r.out);
+        }
+        check(cli::loadOrientedImage((dir / "one-bit.pam").string()).status == cli::ImageLoadStatus::Undecodable,
+              "the loader does not decode a one-bit PAM");
+        check(!fs::exists(dir / "no.png"), "nothing is written for a refused PAM");
+    }
+
+    std::string pnmHeader(int kind, int width, int height, int maximum) {
+        return "P" + std::to_string(kind) + "\n" + std::to_string(width) + " " + std::to_string(height) + "\n" +
+            std::to_string(maximum) + "\n";
+    }
+
+    // Samples as a binary or a text PNM stores them.
+    std::string pnmSamples(int kind, const std::vector<int> &samples) {
+        std::string out;
+        for (const int sample : samples) {
+            if (kind >= 5) {
+                out += static_cast<char>(sample);
+            } else {
+                out += std::to_string(sample) + "\n";
+            }
+        }
+        return out;
+    }
+
+    // The decoder scales text-format PGM and PPM to 0..255 itself, rounding down, and takes a sample above the maximum
+    // as the maximum. It hands binary ones over as stored, so the loader does the same to them.
+    void testPnmRange() {
+        const fs::path dir = gDir / "pnm";
+        fs::create_directories(dir);
+        const auto load = [&](const std::string &name, const std::string &bytes) {
+            writeBytes(dir / name, bytes);
+            return cli::loadOrientedImage((dir / name).string());
+        };
+        const auto reads = [](const cli::LoadedImage &loaded, const cv::Mat &expected) {
+            return loaded.status == cli::ImageLoadStatus::Ok && loaded.image.type() == expected.type() &&
+                loaded.image.size() == expected.size() && cv::norm(loaded.image, expected, cv::NORM_INF) == 0;
+        };
+
+        // Every 8-bit maximum against every byte value, so every rounding boundary and every sample past the maximum.
+        std::string wrong;
+        for (int maximum = 1; maximum <= 255 && wrong.empty(); ++maximum) {
+            std::vector<int> values(256);
+            cv::Mat expected(1, 256, CV_8UC1);
+            for (int v = 0; v < 256; ++v) {
+                values[v] = v;
+                expected.at<unsigned char>(0, v) = static_cast<unsigned char>(std::min(v, maximum) * 255 / maximum);
+            }
+            const cli::LoadedImage binary = load("all.pgm", pnmHeader(5, 256, 1, maximum) + pnmSamples(5, values));
+            const cli::LoadedImage text = load("all-text.pgm", pnmHeader(2, 256, 1, maximum) + pnmSamples(2, values));
+            if (!reads(binary, expected) || !reads(text, expected) ||
+                binary.samplesAboveMaximum != (maximum < 255) || text.samplesAboveMaximum) {
+                wrong = "maximum " + std::to_string(maximum);
+            }
+        }
+        check(wrong.empty(), "every maximum from 1 to 255 reads every byte value alike from binary and text PGM", wrong);
+
+        // Values worked out by hand: black, the first step, either side of half, the step below the top, and the top.
+        struct Table {
+            int maximum;
+            std::vector<int> stored;
+            std::vector<int> read;
+        };
+        const Table tables[] = {{1, {0, 1}, {0, 255}},
+                                {2, {0, 1, 2}, {0, 127, 255}},
+                                {15, {0, 1, 7, 8, 14, 15}, {0, 17, 119, 136, 238, 255}},
+                                {63, {0, 1, 31, 32, 62, 63}, {0, 4, 125, 129, 250, 255}},
+                                {100, {0, 1, 50, 99, 100}, {0, 2, 127, 252, 255}},
+                                {127, {0, 1, 63, 64, 126, 127}, {0, 2, 126, 128, 252, 255}},
+                                {254, {0, 1, 127, 128, 253, 254}, {0, 1, 127, 128, 253, 255}},
+                                {255, {0, 1, 127, 128, 254, 255}, {0, 1, 127, 128, 254, 255}}};
+        for (const Table &table : tables) {
+            const int width = static_cast<int>(table.stored.size());
+            cv::Mat grey(1, width, CV_8UC1);
+            // Colour: red takes the value, green the one before it, blue the one before that; decoded blue first.
+            cv::Mat colour(1, width, CV_8UC3);
+            std::vector<int> triples;
+            for (int x = 0; x < width; ++x) {
+                grey.at<unsigned char>(0, x) = static_cast<unsigned char>(table.read[x]);
+                for (int c = 0; c < 3; ++c) {
+                    const int index = (x + width - c) % width;
+                    triples.push_back(table.stored[index]);
+                    colour.at<cv::Vec3b>(0, x)[2 - c] = static_cast<unsigned char>(table.read[index]);
+                }
+            }
+            for (const int kind : {2, 3, 5, 6}) {
+                const bool isColour = kind == 3 || kind == 6;
+                const cli::LoadedImage loaded = load("table.pnm", pnmHeader(kind, width, 1, table.maximum) +
+                                                         pnmSamples(kind, isColour ? triples : table.stored));
+                check(reads(loaded, isColour ? colour : grey) && !loaded.samplesAboveMaximum,
+                      "P" + std::to_string(kind) + " with a maximum of " + std::to_string(table.maximum) +
+                          " is read at full range");
+            }
+        }
+
+        // The maximum is found past comments and leading zeros, and samples that look like blank space are samples.
+        cv::Mat spaced(1, 4, CV_8UC1);
+        const unsigned char scaled[] = {25, 81, 33, 255};
+        std::copy(scaled, scaled + 4, spaced.ptr<unsigned char>(0));
+        check(reads(load("header.pgm", "P5\n# one\n4 1\n# two\r0100\n" + pnmSamples(5, {10, 32, 13, 100})), spaced),
+              "a binary PGM maximum behind comments and leading zeros is used");
+
+        // PBM has no maximum: 1 is black.
+        cv::Mat bits(1, 8, CV_8UC1);
+        for (int x = 0; x < 8; ++x) {
+            bits.at<unsigned char>(0, x) = x % 2 == 0 ? 0 : 255;
+        }
+        check(reads(load("text.pbm", "P1\n8 1\n1 0 1 0 1 0 1 0\n"), bits) &&
+                  reads(load("binary.pbm", "P4\n8 1\n\xaa"), bits),
+              "PBM is read as before");
+
+        // Whole pictures: a PGM or PPM embeds exactly as a PNG of the same picture.
+        const int width = 640;
+        const int height = 480;
+        cv::Mat scene = picture(width, height);
+        cv::rectangle(scene, cv::Rect(width / 2, height / 2, 48, 48), cv::Scalar(255, 255, 255), cv::FILLED);
+        cv::rectangle(scene, cv::Rect(width / 2 + 48, height / 2, 48, 48), cv::Scalar(0, 0, 0), cv::FILLED);
+        for (const int maximum : {15, 63, 100, 127, 254, 255}) {
+            for (const int kind : {5, 6}) {
+                const int channels = kind == 6 ? 3 : 1;
+                std::vector<int> samples;
+                cv::Mat expected(height, width, CV_8UC(channels));
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const cv::Vec3b &bgr = scene.at<cv::Vec3b>(y, x);
+                        for (int c = 0; c < channels; ++c) {
+                            const int full = channels == 1 ? bgr[1] : bgr[2 - c]; // red first
+                            const int stored = (full * maximum + 127) / 255;
+                            samples.push_back(stored);
+                            expected.ptr<unsigned char>(y)[x * channels + (channels == 1 ? 0 : 2 - c)] =
+                                static_cast<unsigned char>(stored * 255 / maximum);
+                        }
+                    }
+                }
+                const std::string name = "p" + std::to_string(kind) + "-" + std::to_string(maximum);
+                const std::string label = "P" + std::to_string(kind) + " maximum " + std::to_string(maximum) + ": ";
+                const cli::LoadedImage loaded = load(name + ".pnm", pnmHeader(kind, width, height, maximum) +
+                                                                        pnmSamples(kind, samples));
+                check(reads(loaded, expected), label + "every sample of the picture is read at full range");
+                cv::imwrite((dir / (name + ".png")).string(), expected);
+                const auto embed = [&](const std::string &source, const std::string &output) {
+                    return rse("embed --in pnm/" + source + " --out pnm/" + output + " --message 'pnm payload' --json");
+                };
+                const Run fromPnm = embed(name + ".pnm", name + "-a.png");
+                const Run fromPng = embed(name + ".png", name + "-b.png");
+                check(fromPnm.code == 0 && fromPng.code == 0 && !contains(fromPnm.err, "above the maximum"),
+                      label + "embeds as its PNG does, without a warning", fromPnm.out + fromPnm.err + fromPng.out);
+                check(!jsonValue(fromPnm.out, "snr").empty() &&
+                          jsonValue(fromPnm.out, "snr") == jsonValue(fromPng.out, "snr") &&
+                          jsonValue(fromPnm.out, "width") == "640" && jsonValue(fromPnm.out, "height") == "480",
+                      label + "same SNR and size as its PNG", fromPnm.out + fromPng.out);
+                const cv::Mat a = cv::imread((dir / (name + "-a.png")).string(), cv::IMREAD_UNCHANGED);
+                const cv::Mat b = cv::imread((dir / (name + "-b.png")).string(), cv::IMREAD_UNCHANGED);
+                check(!a.empty() && a.type() == CV_8UC3 && b.type() == CV_8UC3 && a.size() == b.size() &&
+                          cv::norm(a, b, cv::NORM_INF) == 0,
+                      label + "the same output pixels as from its PNG, without alpha");
+                const Run back = rse("extract --in pnm/" + name + "-a.png --json");
+                check(back.code == 0 && contains(back.out, "pnm payload"), label + "message recovered", back.out);
+            }
+        }
+
+        // A sample above the maximum is read as the maximum, and the command says so.
+        for (const int kind : {5, 6}) {
+            std::string bytes = pnmHeader(kind, width, height, 100);
+            for (int i = 0; i < width * height * (kind == 6 ? 3 : 1); ++i) {
+                bytes += static_cast<char>(i % 997 == 0 ? 200 : 20 + (i * 7 + i / width) % 80);
+            }
+            writeBytes(dir / "above.pnm", bytes);
+            const std::string label = "P" + std::to_string(kind) + " with samples above its maximum: ";
+            const Run made = rse("embed --in pnm/above.pnm --out pnm/above.png --message m --overwrite --json");
+            check(made.code == 0 && contains(made.err, "above the maximum") && !contains(made.out, "above the maximum"),
+                  label + "embed warns on standard error", made.out + made.err);
+            for (const char *command : {"extract", "verify"}) {
+                const Run r = rse(std::string(command) + " --in pnm/above.pnm");
+                check(contains(r.err, "above the maximum"), label + command + " warns", r.err);
+            }
+        }
+
+        // 16-bit samples are not supported, and a header the decoder refuses is not read.
+        for (const int maximum : {256, 1023, 65535}) {
+            writeBytes(dir / "deep.ppm",
+                       pnmHeader(6, width, height, maximum) + std::string(width * height * 6, '\x01'));
+            for (const char *command : {"embed --out pnm/deep.png --message m", "extract", "verify"}) {
+                const Run r = rse(std::string(command) + " --in pnm/deep.ppm --json");
+                check(r.code == 1 && contains(r.out, "invalid_image") && !fs::exists(dir / "deep.png"),
+                      "a maximum of " + std::to_string(maximum) + " is refused by " + command, r.out);
+            }
+        }
+        for (const int maximum : {0, 65536}) {
+            writeBytes(dir / "bad.pgm", pnmHeader(5, 4, 1, maximum) + "abcd");
+            const Run r = rse("embed --in pnm/bad.pgm --out pnm/bad.png --message m --json");
+            check(r.code == 1 && contains(r.out, "invalid_image") && !fs::exists(dir / "bad.png"),
+                  "a maximum of " + std::to_string(maximum) + " is refused", r.out);
+        }
+        writeBytes(dir / "limit.ppm", pnmHeader(6, width, height, 100) + std::string(width * height * 3, '\x32'));
+        const Run limited = rse("embed --in pnm/limit.ppm --out pnm/limit.png --message m --max-pixels 1000 --json");
+        check(limited.code == 1 && contains(limited.out, "limit_exceeded") && !fs::exists(dir / "limit.png"),
+              "a pixel limit applies to a low-range PPM before it is read", limited.out);
+    }
+
     void testSourceReplacement() {
         const fs::path dir = gDir / "source";
         fs::create_directories(dir);
@@ -2402,6 +2711,8 @@ int main(int argc, char **argv) {
     testPresentationFormats();
     testTerminalSafety();
     testFileSafety();
+    testPam();
+    testPnmRange();
     testIncompleteJpeg();
     testWorkflows();
     testHeaderInspection();

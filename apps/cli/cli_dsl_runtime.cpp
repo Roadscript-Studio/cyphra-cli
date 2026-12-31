@@ -8,6 +8,7 @@
 #include "cli_dsl_semantic.hpp"
 #include "cli_failure.hpp"
 #include "cli_image_io.hpp"
+#include "cli_ir_validation.hpp"
 #include "cli_print.hpp"
 #include "cli_report.hpp"
 
@@ -467,10 +468,15 @@ namespace roadscript::cli {
                         printSectionHeader(std::cout, "Workflow Step " + std::to_string(stepNumber));
                         printKeyValue(std::cout, "Source", spanPrefix(step.span));
                         printWorkflowCommandPreview(command);
-                        // A dry run writes nothing, but whether the name can be written to is already known.
-                        if (command.kind == CommandKind::Embed &&
+                        // A dry run writes nothing, but a layout without its key, and a name that cannot be written
+                        // to, are already known.
+                        std::optional<std::string> problem = layoutWithoutKey(command);
+                        if (!problem && command.kind == CommandKind::Embed &&
                             !isSupportedOutputPath(command.options.outputPath)) {
-                            const std::string reason = unsupportedOutputMessage(command.options.outputPath);
+                            problem = unsupportedOutputMessage(command.options.outputPath);
+                        }
+                        if (problem) {
+                            const std::string &reason = *problem;
                             if (context.stats.failedSteps++ == 0) {
                                 context.stats.failedStepNumber = stepNumber;
                                 context.stats.failedCommand = std::string(commandKindName(command.kind));

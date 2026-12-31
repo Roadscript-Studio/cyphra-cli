@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string>
 
 namespace roadscript::cli {
@@ -155,7 +156,7 @@ namespace roadscript::cli {
         return 0;
     }
 
-    int validateCommandRequirements(const CommandIR &command, std::string_view argv0) {
+    static int requireOptions(const CommandIR &command, std::string_view argv0) {
         const CommonOptions &options = command.options;
         switch (command.kind) {
             case CommandKind::Version:
@@ -187,6 +188,33 @@ namespace roadscript::cli {
                 return options.inputPath.empty()
                     ? missingOption(command, argv0, "--in <image>", "verify --in marked.png")
                     : 0;
+        }
+        return 0;
+    }
+
+    std::optional<std::string> layoutWithoutKey(const CommandIR &command) {
+        const CommonOptions &options = command.options;
+        // `info` only counts what the layout would hold, and Mosaic takes no key at all.
+        const bool usesLayout = command.kind == CommandKind::Embed || command.kind == CommandKind::Extract ||
+                                command.kind == CommandKind::Verify;
+        const bool keyNamed = options.key.has_value() || options.keyFileGiven || !options.keyFilePath.empty() ||
+                              options.keyEnvGiven || !options.keyEnvName.empty();
+        if (!usesLayout || keyNamed || !usesKeyedShuffle(options.layout) ||
+            roadscript::watermark::isMosaicProtocol(options.protocol)) {
+            return std::nullopt;
+        }
+        return std::string(options.inWorkflow ? "layout keyed_shuffle" : "--layout keyed-shuffle") + " needs a key.";
+    }
+
+    int validateCommandRequirements(const CommandIR &command, std::string_view argv0) {
+        if (const int status = requireOptions(command, argv0); status != 0) {
+            return status;
+        }
+        if (const std::optional<std::string> reason = layoutWithoutKey(command)) {
+            return printCommandError(command, error_code::kInvalidArguments, *reason,
+                                     command.options.inWorkflow
+                                         ? "Add key_file or key_env, or leave layout out."
+                                         : "Supply one with --key-file, --key-env or --key, or leave --layout out.");
         }
         return 0;
     }

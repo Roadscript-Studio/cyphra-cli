@@ -526,6 +526,9 @@ namespace roadscript::cli {
             result.source.transparency = false;
             result.decoded.channels = colour ? 3 : 1;
             result.decoded.bytesPerSample = maximum > 255 ? 2 : 1;
+            if ((kind == 5 || kind == 6) && maximum < 255) {
+                result.source.unscaledMaximum = static_cast<int>(maximum);
+            }
         }
 
         // One line of a PAM header, split as the decoder splits it. False where the decoder would give up.
@@ -641,6 +644,9 @@ namespace roadscript::cli {
             result.source.transparency = *depth == 2 || *depth == 4;
             result.decoded.channels = static_cast<int>(*depth);
             result.decoded.bytesPerSample = *maximum > 255 ? 2 : 1;
+            if (*maximum > 1 && *maximum < 255) {
+                result.source.unscaledMaximum = static_cast<int>(*maximum);
+            }
         }
     } // namespace
 

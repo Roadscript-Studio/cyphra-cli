@@ -59,7 +59,7 @@ Status of the current source, as planned for the first release (v0.1.0).
 | Terminal UI (`apps/tui`) | **Experimental prototype**, source only. It needs Node.js and a locally built `rse`, and is **not** part of the download |
 | Other platforms, a graphical application, installers, package-manager distribution | **Not available** |
 
-"Stable" means the behaviour is tested and documented, not that the watermark survives any particular image edit. **Cyphra CLI makes no claim about robustness** against re-compression, resizing, cropping, screenshots or deliberate removal, and a watermark is not a copy-protection or security mechanism. Write watermarked images as lossless PNG.
+"Stable" means the behaviour is tested and documented, not that the watermark survives any particular image edit. **Cyphra CLI makes no claim about robustness** against re-compression, resizing, cropping, screenshots or deliberate removal, and a watermark is not a copy-protection or security mechanism. Recovering a message does not show who made an image or whether it was altered. Write watermarked images as lossless PNG.
 
 ### Supported images
 

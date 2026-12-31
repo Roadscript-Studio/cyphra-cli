@@ -38,6 +38,9 @@ namespace roadscript::cli {
         bool progressive = false; // progressive JPEG or interlaced PNG
         bool animated = false; // APNG or animated WebP; only one frame is ever read
         bool os2Header = false; // a BMP with the 12-byte header of OS/2 1.x
+        // A PAM or binary PGM/PPM whose 8-bit samples end at a maximum below 255. The decoder hands them over as stored, so
+        // they are scaled to 0..255 after decoding.
+        std::optional<int> unscaledMaximum;
         // A 32-bit BMP with colour masks whose decoded pixels have to be put in order or cut down to three channels:
         // which byte of each decoded pixel is red, green and blue, in that order. Behind a header of less than 56 bytes
         // the decoder does not read the masks; behind a longer one it does, but it adds an opaque alpha channel when the
@@ -87,4 +90,10 @@ namespace roadscript::cli {
     };
 
     ImageInspection inspectImage(const std::string &path);
+
+    // A PAM with a maximum of 1 stores one byte a sample, which the pinned decoder reads as one bit a sample, so what it
+    // returns is not the picture. Such a file is refused.
+    inline bool isOneBitPam(const ImageInspection &inspected) {
+        return inspected.format == ImageFormat::Pam && inspected.source.bitsPerSample == 1;
+    }
 } // namespace roadscript::cli

@@ -100,6 +100,8 @@ namespace roadscript::cli {
         constexpr const char *kUnreadableMasks =
             "the BMP colour masks are missing, overlapping or broken, so the picture's colours cannot be read reliably. "
             "Nothing was decoded.";
+        constexpr const char *kOneBitPam =
+            "PAM images with a maximum value of 1 are not read correctly. Nothing was decoded.";
         constexpr const char *kDamagedTransparency =
             "The PNG's transparency entry (tRNS) is damaged or misplaced and was ignored, so the pixels it was meant to "
             "make transparent are read as opaque.";
@@ -119,6 +121,10 @@ namespace roadscript::cli {
                 if (header.source.maskedBytes && (*header.source.maskedBytes)[0] < 0) {
                     return reportFailure(options.json, error_code::kInvalidImage, kUnreadableMasks,
                                          "Save the picture again as a PNG or a 24-bit BMP.");
+                }
+                if (isOneBitPam(header)) {
+                    return reportFailure(options.json, error_code::kInvalidImage, kOneBitPam,
+                                         "Save the picture again as a PNG.");
                 }
                 return 0;
             }

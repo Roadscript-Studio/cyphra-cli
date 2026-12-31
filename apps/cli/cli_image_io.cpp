@@ -113,6 +113,37 @@ namespace roadscript::cli {
             // Three channels over the same memory, with the rows where they were.
             return pixels.reshape(1).colRange(0, pixels.cols * 3).reshape(3);
         }
+
+        // The decoder hands over a colour PAM in the order the file stores it, red first, when every channel is kept;
+        // every other format arrives blue first. Red and blue are exchanged in place, so nothing is allocated.
+        void blueFirst(cv::Mat &pixels) {
+            const int channels = pixels.channels();
+            for (int y = 0; y < pixels.rows; ++y) {
+                std::uint8_t *pixel = pixels.ptr<std::uint8_t>(y);
+                for (int x = 0; x < pixels.cols; ++x, pixel += channels) {
+                    std::swap(pixel[0], pixel[2]);
+                }
+            }
+        }
+
+        // Scales samples that end at `maximum` to 0..255, in place, as the decoder itself does for text-format PNM: the
+        // result is rounded down, and a sample above the maximum counts as the maximum. True if any sample was above it.
+        bool toFullRange(cv::Mat &pixels, int maximum) {
+            std::array<std::uint8_t, 256> full{};
+            for (int value = 0; value < 256; ++value) {
+                full[value] = static_cast<std::uint8_t>(std::min(value, maximum) * 255 / maximum);
+            }
+            const int samples = pixels.cols * pixels.channels();
+            bool above = false;
+            for (int y = 0; y < pixels.rows; ++y) {
+                std::uint8_t *row = pixels.ptr<std::uint8_t>(y);
+                for (int i = 0; i < samples; ++i) {
+                    above |= row[i] > maximum;
+                    row[i] = full[row[i]];
+                }
+            }
+            return above;
+        }
     } // namespace
 
     bool isSupportedOutputPath(const std::string &path) {
@@ -267,7 +298,9 @@ namespace roadscript::cli {
             return result;
         }
         const std::optional<std::array<int, 3>> &maskedBytes = inspected.source.maskedBytes;
-        if (maskedBytes && (*maskedBytes)[0] < 0) { // refused before anything the size of the picture is allocated
+        // Refused before anything the size of the picture is allocated: unusable BMP masks, and a PAM with a maximum
+        // of 1, whose one byte a sample the decoder reads as one bit a sample.
+        if ((maskedBytes && (*maskedBytes)[0] < 0) || isOneBitPam(inspected)) {
             result.status = ImageLoadStatus::Undecodable;
             return result;
         }
@@ -295,6 +328,12 @@ namespace roadscript::cli {
                 return result;
             }
             stored = orderColours(stored, *maskedBytes);
+        }
+        if (inspected.format == ImageFormat::Pam && stored.depth() == CV_8U && stored.channels() >= 3) {
+            blueFirst(stored);
+        }
+        if (inspected.source.unscaledMaximum && stored.depth() == CV_8U) {
+            result.samplesAboveMaximum = toFullRange(stored, *inspected.source.unscaledMaximum);
         }
         result.orientation = inspected.source.orientation;
         result.image = applyExifOrientation(stored, result.orientation);

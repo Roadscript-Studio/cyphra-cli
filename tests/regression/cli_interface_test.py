@@ -646,9 +646,51 @@ def main():
         r, out, err = shown("extract", "--in", "locked.png", "--key", "two")
         check("No recoverable watermark found." in out and "wrong key" not in (out + err).lower()
               and "check that this is the same one" in err, "no claim that the key is wrong", out + err)
-        r, out, err = shown("extract", "--in", "p.png", "--layout", "keyed-shuffle")
-        check(r.returncode == 1 and "Recovery could not be performed." in out and "requires a key" in out
+        r, out, err = shown("extract", "--in", "p.png", "--protocol", "mosaic", "--key", "k")
+        check(r.returncode == 1 and "Recovery could not be performed." in out and "does not support keying" in out
               and "No recoverable watermark" not in out, "a search that could not run says so", out)
+
+        # --- the shuffled layout needs a key: a wrong command line, found before any picture is read -----------------
+        shuffle = ["--layout", "keyed-shuffle"]
+        for arguments in (["embed", "--in", "photo.png", "--out", "nokey.png", "--message", "m"],
+                          ["embed", "--in", "missing.png", "--out", "nokey.png", "--message", "m"],
+                          ["extract", "--in", "p.png"], ["extract", "--in", "missing.png"],
+                          ["verify", "--in", "p.png"], ["verify", "--in", "missing.png"]):
+            label = f"{arguments[0]} {arguments[2]} with keyed-shuffle and no key"
+            h = fails([*arguments, *shuffle], 2, "invalid_arguments", label)
+            check(b"--layout keyed-shuffle needs a key." in h.stderr and b"--key-file" in h.stderr
+                  and h.stdout == b"", f"{label}: says what is missing", show(h))
+        check(not (work / "nokey.png").exists(), "nothing is written without the key")
+        r = run("embed", "--in", "photo.png", *shuffle, "--message", "m", "--json")
+        check(r.returncode == 2 and "--out" in result_of(r).get("error", ""),
+              "a missing option is reported before the missing key", show(r))
+        r = run("info", "--in", "photo.png", *shuffle, "--json")
+        check(r.returncode == 0 and result_of(r).get("layout") == "keyed-shuffle",
+              "info counts what the shuffled layout would hold without a key", show(r))
+        fails(["embed", "--in", "photo.png", "--out", "nokey.png", "--message", "m", "--key", "", *shuffle], 2,
+              "invalid_key", "an empty key is still reported as one")
+        for source, extra in ((["--key", "k"], {}), (["--key-file", "key.txt"], {}),
+                              (["--key-env", "RSE_LAYOUT_KEY"], {"RSE_LAYOUT_KEY": "k"})):
+            r = run("embed", "--in", "photo.png", "--out", "shuffled.png", "--message", "m", "--overwrite", "--json",
+                    *shuffle, *source, env=extra)
+            back = run("extract", "--in", "shuffled.png", "--json", *shuffle, *source, env=extra)
+            check(r.returncode == 0 and result_of(back).get("decoded_message") == "m",
+                  f"keyed-shuffle with {source[0]} is unchanged", show(r) + show(back))
+        embed_step = ('embed {{\n  in: "photo.png"\n  out: "{}"\n  msg_block: "m"\n  overwrite: true\n{}}}\n')
+        (work / "nokey.rsx").write_text(embed_step.format("first.png", "")
+                                        + embed_step.format("second.png", "  layout: keyed_shuffle\n"))
+        (work / "envkey.rsx").write_text(embed_step.format("third.png",
+                                                           '  layout: keyed_shuffle\n  key_env: "RSE_UNSET"\n'))
+        r = run("run", "envkey.rsx", "--dry-run")
+        check(r.returncode == 0 and b"needs a key" not in r.stdout + r.stderr,
+              "a dry run accepts a layout whose key source is named, without reading it", show(r))
+        for flags, status in (([], 2), (["--dry-run"], 1)):
+            (work / "first.png").unlink(missing_ok=True)
+            r = run("run", "nokey.rsx", *flags)
+            label = "workflow dry run" if flags else "workflow run"
+            check(r.returncode == status and b"ayout keyed_shuffle needs a key." in r.stdout + r.stderr
+                  and not (work / "second.png").exists(), f"{label}: the layout needs a key", show(r))
+            check((work / "first.png").exists() == (not flags), f"{label}: the earlier step", show(r))
 
         limited = ["embed", "--in", "photo.png", "--out", "limited.png", "--message", "hello"]
         r, out, err = shown(*limited, "--max-pixels", "1000000")

@@ -25,6 +25,8 @@ namespace roadscript::cli {
         cv::Mat image;          // as cv::IMREAD_UNCHANGED, then oriented; empty unless status is Ok
         ImageLoadStatus status = ImageLoadStatus::Ok;
         int orientation = 1;    // the EXIF value that was applied (1..8)
+        // A binary PGM, PPM or PAM held a sample above the maximum it declares, which was read as that maximum.
+        bool samplesAboveMaximum = false;
     };
 
     // Decodes the picture whose header `inspected` describes. A file that has changed since, or that decodes to another
